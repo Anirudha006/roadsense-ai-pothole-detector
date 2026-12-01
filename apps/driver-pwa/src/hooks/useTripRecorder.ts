@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { Trip, GPSPoint, Hazard, haversineDistance } from '@roadsense/shared';
 import { localStorageService } from '../services/local-storage';
+import { DriverCloudSyncService } from '../services/supabaseService';
 
 export function useTripRecorder() {
   const [isRecording, setIsRecording] = useState(false);
@@ -10,6 +11,7 @@ export function useTripRecorder() {
 
   const timerRef = useRef<any>(null);
   const lastPointRef = useRef<GPSPoint | null>(null);
+  const isRecordingRef = useRef(false);
 
   const startTrip = useCallback(() => {
     const newTrip: Trip = {
@@ -21,6 +23,7 @@ export function useTripRecorder() {
       syncStatus: 'pending',
     };
 
+    isRecordingRef.current = true;
     setCurrentTrip(newTrip);
     setIsRecording(true);
     setElapsedSeconds(0);
@@ -32,39 +35,49 @@ export function useTripRecorder() {
     }, 1000);
   }, []);
 
-  const addGPSPoint = useCallback(
-    (pt: GPSPoint) => {
-      if (!isRecording || !currentTrip) return;
+  const addGPSPoint = useCallback((pt: GPSPoint) => {
+    if (!isRecordingRef.current) return;
 
-      setCurrentTrip((prev) => {
-        if (!prev) return prev;
+    setCurrentTrip((prev) => {
+      if (!prev) return prev;
 
-        let addedDist = 0;
-        if (lastPointRef.current) {
-          addedDist = haversineDistance(
-            lastPointRef.current.lat,
-            lastPointRef.current.lon,
-            pt.lat,
-            pt.lon
-          );
-        }
-        lastPointRef.current = pt;
+      let addedDist = 0;
+      if (lastPointRef.current) {
+        addedDist = haversineDistance(
+          lastPointRef.current.lat,
+          lastPointRef.current.lon,
+          pt.lat,
+          pt.lon
+        );
+        // Ignore tiny GPS jitter < 5m so the surveyed green line stays clean on the road
+        if (addedDist < 5) return prev;
+      }
+      lastPointRef.current = pt;
 
-        const updatedTrip: Trip = {
-          ...prev,
-          totalDistanceMeters: Math.round(prev.totalDistanceMeters + addedDist),
-          path: [...prev.path, pt],
-        };
+      const updatedTrip: Trip = {
+        ...prev,
+        totalDistanceMeters: Math.round(prev.totalDistanceMeters + addedDist),
+        path: [...prev.path, pt],
+      };
 
-        return updatedTrip;
-      });
-    },
-    [isRecording, currentTrip]
-  );
+      // Auto-save every 10 points & stream genuine surveyed path to Supabase
+      if (updatedTrip.path.length % 10 === 0) {
+        localStorageService.saveTrip(updatedTrip).catch(() => {});
+        const coords: [number, number][] = updatedTrip.path.map((p) => [p.lat, p.lon]);
+        DriverCloudSyncService.syncSurveyedRoute(
+          updatedTrip.id,
+          coords,
+          updatedTrip.totalDistanceMeters / 1000
+        ).catch(() => {});
+      }
+
+      return updatedTrip;
+    });
+  }, []);
 
   const recordHazard = useCallback(
     async (hazard: Hazard) => {
-      if (!isRecording || !currentTrip) return;
+      if (!isRecordingRef.current) return;
 
       setHazardCount((prev) => prev + 1);
       setCurrentTrip((prev) => (prev ? { ...prev, potholesDetected: prev.potholesDetected + 1 } : null));
@@ -72,12 +85,13 @@ export function useTripRecorder() {
       // Queue for offline sync
       await localStorageService.queueHazard(hazard);
     },
-    [isRecording, currentTrip]
+    []
   );
 
   const stopTrip = useCallback(async () => {
     if (!currentTrip) return null;
 
+    isRecordingRef.current = false;
     if (timerRef.current) {
       clearInterval(timerRef.current);
       timerRef.current = null;
@@ -90,6 +104,15 @@ export function useTripRecorder() {
     };
 
     await localStorageService.saveTrip(completedTrip);
+    if (completedTrip.path.length >= 2) {
+      const coords: [number, number][] = completedTrip.path.map((p) => [p.lat, p.lon]);
+      await DriverCloudSyncService.syncSurveyedRoute(
+        completedTrip.id,
+        coords,
+        completedTrip.totalDistanceMeters / 1000
+      );
+    }
+
     setIsRecording(false);
     setCurrentTrip(null);
 

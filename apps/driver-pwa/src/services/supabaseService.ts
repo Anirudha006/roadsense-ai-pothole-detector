@@ -62,4 +62,79 @@ export class DriverCloudSyncService {
       return false;
     }
   }
+
+  /**
+   * Sync a genuine surveyed road trip path (green corridor) to Supabase
+   */
+  static async syncSurveyedRoute(
+    tripId: string,
+    path: [number, number][],
+    distanceKm: number
+  ): Promise<boolean> {
+    if (!path || path.length < 2) return false;
+    try {
+      const lastPt = path[path.length - 1];
+      const pointWkt = `POINT(${lastPt[1]} ${lastPt[0]})`;
+      const payload = {
+        hazard_id: `survey_trip_${tripId}`,
+        image_url: `survey://trip/${tripId}`,
+        gps_location: pointWkt,
+        latitude: lastPt[0],
+        longitude: lastPt[1],
+        altitude: 762.0,
+        speed_kmh: 0.0,
+        heading: 0.0,
+        confidence: 1.0,
+        severity: 'low',
+        bbox: {
+          type: 'survey_path',
+          distanceKm: Number(distanceKm.toFixed(2)),
+          path,
+        },
+        yolo_label: `survey_route ${distanceKm.toFixed(2)}km`,
+      };
+
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/pothole_training_images?on_conflict=hazard_id`, {
+        method: 'POST',
+        headers: {
+          ...this.getHeaders(),
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        },
+        body: JSON.stringify(payload),
+      });
+
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Fetch genuine surveyed road paths from Supabase
+   */
+  static async fetchSurveyedRoutes(): Promise<{ id: string; distanceKm: number; path: [number, number][] }[]> {
+    try {
+      const res = await fetch(
+        `${SUPABASE_URL}/rest/v1/pothole_training_images?hazard_id=like.survey_trip_*&select=hazard_id,bbox&order=created_at.desc&limit=100`,
+        {
+          method: 'GET',
+          headers: {
+            apikey: SUPABASE_ANON_KEY,
+            Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+          },
+        }
+      );
+      if (!res.ok) return [];
+      const rows = await res.json();
+      return (rows || [])
+        .map((r: any) => ({
+          id: r.hazard_id,
+          distanceKm: Number(r.bbox?.distanceKm || 0),
+          path: Array.isArray(r.bbox?.path) ? r.bbox.path : [],
+        }))
+        .filter((r: any) => r.path.length > 1);
+    } catch {
+      return [];
+    }
+  }
 }

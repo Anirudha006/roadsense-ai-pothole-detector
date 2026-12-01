@@ -1,6 +1,11 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import L from 'leaflet';
-import 'leaflet/dist/leaflet.css';
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+// @ts-ignore - Vite ?url query imports worker bundle for production PWA / Capacitor
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
+
+// Configure WebGL worker URL so Vite bundles it into local assets for Capacitor/mobile WebView
+maplibregl.setWorkerUrl(maplibreWorkerUrl);
 import {
   CornerUpRight,
   CornerUpLeft,
@@ -221,17 +226,14 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
   onCycleRiskFilter,
 }) => {
   const mapContainerRef = useRef<HTMLDivElement>(null);
-  const mapInstanceRef = useRef<L.Map | null>(null);
-  const tileLayerRef = useRef<L.TileLayer | null>(null);
-  const vehicleMarkerRef = useRef<L.Marker | null>(null);
-  const accuracyCircleRef = useRef<L.Circle | null>(null);
-  const destinationMarkerRef = useRef<L.Marker | null>(null);
-  const roadCalloutMarkerRef = useRef<L.Marker | null>(null);
-  const routeLineRef = useRef<L.Polyline | null>(null);
-  const routeOutlineRef = useRef<L.Polyline | null>(null);
-  const hazardsLayerRef = useRef<L.LayerGroup | null>(null);
-  const surveyedRoadsLayerRef = useRef<L.LayerGroup | null>(null);
-  const liveBreadcrumbsLayerRef = useRef<L.Polyline | null>(null);
+  const mapInstanceRef = useRef<maplibregl.Map | null>(null);
+  const isMapLoadedRef = useRef<boolean>(false);
+  const vehicleMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const vehicleElRef = useRef<HTMLDivElement | null>(null);
+  const destinationMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const roadCalloutMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const hazardMarkersRef = useRef<maplibregl.Marker[]>([]);
+  const routeCoordsRef = useRef<[number, number][]>([]);
   const lastDestIdRef = useRef<string | null>(null);
 
   // Surveyed Roads layer toggle
@@ -348,59 +350,26 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
 
   // Sync Heading-Up auto-orientation with active vehicle heading
   useEffect(() => {
-    if (isHeadingUp) {
+    if (isHeadingUp && mapInstanceRef.current) {
       const targetHeading = isSimulatingRide ? simHeading : (heading || 0);
-      setMapBearing(-targetHeading);
+      setMapBearing(Math.round(targetHeading));
+      mapInstanceRef.current.easeTo({ bearing: targetHeading, pitch: 45, duration: 250 });
     }
   }, [isHeadingUp, heading, simHeading, isSimulatingRide]);
 
-  // Touch gesture handlers for 2-finger twist rotation
-  const handleTouchStart = (e: React.TouchEvent) => {
-    if (e.touches.length === 2) {
-      const t1 = e.touches[0];
-      const t2 = e.touches[1];
-      const angle = Math.atan2(t2.clientY - t1.clientY, t2.clientX - t1.clientX) * (180 / Math.PI);
-      twoFingerStartRef.current = { angle, initialBearing: mapBearing };
-      setIsGestureRotating(true);
-      setIsUserPanned(true);
-    }
-  };
-
-  const handleTouchMove = (e: React.TouchEvent) => {
-    if (e.touches.length === 2 && twoFingerStartRef.current) {
-      const t1 = e.touches[0];
-      const t2 = e.touches[1];
-      const currentAngle = Math.atan2(t2.clientY - t1.clientY, t2.clientX - t1.clientX) * (180 / Math.PI);
-      const delta = currentAngle - twoFingerStartRef.current.angle;
-      const newBearing = Math.round((twoFingerStartRef.current.initialBearing + delta + 360) % 360);
-      setMapBearing(newBearing);
-      setIsHeadingUp(false);
-    }
-  };
-
-  const handleTouchEnd = () => {
-    twoFingerStartRef.current = null;
-    setIsGestureRotating(false);
-  };
-
-  const handleRotateLeft = () => {
-    setIsHeadingUp(false);
-    setMapBearing((b) => (b - 45 + 360) % 360);
-  };
-
-  const handleRotateRight = () => {
-    setIsHeadingUp(false);
-    setMapBearing((b) => (b + 45) % 360);
-  };
-
   const handleCompassClick = () => {
-    if (mapBearing !== 0) {
+    if (Math.abs(mapBearing) > 1) {
       // Snap directly to 0 deg True North
       setMapBearing(0);
       setIsHeadingUp(false);
+      mapInstanceRef.current?.easeTo({ bearing: 0, pitch: 0, duration: 300 });
     } else {
       // Toggle vehicle Heading-Up orientation
-      setIsHeadingUp((prev) => !prev);
+      const next = !isHeadingUp;
+      setIsHeadingUp(next);
+      if (!next) {
+        mapInstanceRef.current?.easeTo({ bearing: 0, pitch: 0, duration: 300 });
+      }
     }
   };
 
@@ -414,12 +383,12 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
     return `${hours}:${minutes} ${ampm}`;
   };
 
-  // Continuous ResizeObserver and window resize listener ensures Leaflet tiles always fill 100% of the screen
+  // Continuous ResizeObserver and window resize listener ensures WebGL map always fills 100% of the screen
   useEffect(() => {
     if (!mapContainerRef.current) return;
     const triggerResize = () => {
       if (mapInstanceRef.current) {
-        mapInstanceRef.current.invalidateSize({ pan: false });
+        mapInstanceRef.current.resize();
       }
     };
     const observer = new ResizeObserver(triggerResize);
@@ -433,140 +402,249 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
     };
   }, []);
 
-  // Initialize Leaflet Map ONCE on persistent DOM container
+  // Helper to construct authentic 3D Blue Sedan Car HTML
+  function createCarHtml(carHeading: number) {
+    return `
+      <div style="position: relative; width: 44px; height: 64px; display: flex; align-items: center; justify-content: center; transform: rotate(${carHeading}deg); transition: transform 0.2s ease;">
+        <svg viewBox="0 0 50 86" width="34" height="58" style="filter: drop-shadow(0 6px 12px rgba(0,0,0,0.65));">
+          <rect x="7" y="6" width="36" height="74" rx="10" fill="#00A0E9" stroke="#004D80" stroke-width="2" />
+          <path d="M 12 18 Q 25 10 38 18" stroke="#38BDF8" stroke-width="2" fill="none" opacity="0.6"/>
+          <path d="M 11 26 L 15 17 L 35 17 L 39 26 Z" fill="#E0F2FE" opacity="0.95" />
+          <rect x="11" y="27" width="28" height="32" rx="4" fill="#0284C7" />
+          <rect x="16" y="32" width="18" height="14" rx="2" fill="#0369A1" stroke="#38BDF8" stroke-width="1" />
+          <path d="M 11 60 L 15 69 L 35 69 L 39 60 Z" fill="#BAE6FD" opacity="0.9" />
+          <rect x="9" y="30" width="2" height="26" rx="1" fill="#E0F2FE" opacity="0.8" />
+          <rect x="39" y="30" width="2" height="26" rx="1" fill="#E0F2FE" opacity="0.8" />
+          <rect x="9" y="6" width="7" height="3" rx="1.5" fill="#FEF08A" />
+          <rect x="34" y="6" width="7" height="3" rx="1.5" fill="#FEF08A" />
+          <rect x="9" y="77" width="7" height="3" rx="1.5" fill="#EF4444" />
+          <rect x="34" y="77" width="7" height="3" rx="1.5" fill="#EF4444" />
+          <rect x="3" y="22" width="4" height="6" rx="2" fill="#0284C7" />
+          <rect x="43" y="22" width="4" height="6" rx="2" fill="#0284C7" />
+        </svg>
+      </div>
+    `;
+  }
+
+  // Helper to construct authentic 3D Motorcycle / Bike HTML
+  function createBikeHtml(bikeHeading: number) {
+    return `
+      <div style="position: relative; width: 44px; height: 64px; display: flex; align-items: center; justify-content: center; transform: rotate(${bikeHeading}deg); transition: transform 0.2s ease;">
+        <svg viewBox="0 0 50 86" width="36" height="62" style="filter: drop-shadow(0 6px 12px rgba(0,0,0,0.75));">
+          <polygon points="25,12 8,-4 42,-4" fill="rgba(254, 240, 138, 0.35)" />
+          <rect x="22" y="6" width="6" height="18" rx="3" fill="#1E293B" stroke="#0F172A" stroke-width="1.5" />
+          <rect x="20" y="14" width="10" height="5" rx="2" fill="#0284C7" />
+          <path d="M 8 23 L 25 25 L 42 23" stroke="#CBD5E1" stroke-width="3" stroke-linecap="round" fill="none" />
+          <rect x="7" y="21" width="4" height="4" rx="1" fill="#0F172A" />
+          <rect x="39" y="21" width="4" height="4" rx="1" fill="#0F172A" />
+          <circle cx="5" cy="19" r="2.5" fill="#38BDF8" stroke="#0F172A" stroke-width="1" />
+          <circle cx="45" cy="19" r="2.5" fill="#38BDF8" stroke="#0F172A" stroke-width="1" />
+          <ellipse cx="25" cy="13" rx="4" ry="2.5" fill="#FEF08A" stroke="#F59E0B" stroke-width="1" />
+          <ellipse cx="25" cy="34" rx="9" ry="11" fill="#059669" stroke="#064E3B" stroke-width="2" />
+          <ellipse cx="25" cy="33" rx="5" ry="7" fill="#10B981" />
+          <path d="M 13 46 Q 25 42 37 46 L 35 62 Q 25 60 15 62 Z" fill="#1E293B" stroke="#0F172A" stroke-width="1.5" />
+          <ellipse cx="25" cy="46" rx="8" ry="9" fill="#0F172A" stroke="#00E5FF" stroke-width="1.5" />
+          <path d="M 19 43 Q 25 38 31 43" stroke="#38BDF8" stroke-width="3" stroke-linecap="round" fill="none" />
+          <ellipse cx="25" cy="48" rx="4" ry="2" fill="#334155" />
+          <path d="M 20 62 L 30 62 L 28 75 L 22 75 Z" fill="#0F172A" />
+          <rect x="21" y="68" width="8" height="15" rx="3.5" fill="#1E293B" stroke="#0F172A" stroke-width="1.5" />
+          <rect x="21" y="77" width="8" height="3" rx="1.5" fill="#EF4444" stroke="#DC2626" stroke-width="0.5" />
+        </svg>
+      </div>
+    `;
+  }
+
+  function getVehicleHtml(type: VehicleType = 'four_wheeler', h: number) {
+    return type === 'two_wheeler' ? createBikeHtml(h) : createCarHtml(h);
+  }
+
+  // Initialize 60 FPS WebGL MapLibre GL Map ONCE on persistent DOM container
   useEffect(() => {
     if (!mapContainerRef.current || mapInstanceRef.current) return;
 
-    const map = L.map(mapContainerRef.current, {
-      center: [validLat, validLon],
-      zoom: 17,
-      zoomControl: false,
+    const map = new maplibregl.Map({
+      container: mapContainerRef.current,
+      center: [validLon, validLat],
+      zoom: 16.5,
+      pitch: 0,
+      bearing: 0,
       attributionControl: false,
-      dragging: true,
-      touchZoom: true,
-      scrollWheelZoom: true,
-      doubleClickZoom: true,
-      boxZoom: true,
-      bounceAtZoomLimits: false,
-      inertia: true,
-      inertiaDeceleration: 1800,
-      inertiaMaxSpeed: 3000,
-      easeLinearity: 0.15,
-      worldCopyJump: true,
-    } as any);
+      dragRotate: true,
+      touchZoomRotate: true,
+      touchPitch: true,
+      style: {
+        version: 8,
+        sources: {
+          'dark-streets': {
+            type: 'raster',
+            tiles: [
+              'https://mt0.google.com/vt/lyrs=m&x={x}&y={y}&z={z}',
+              'https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}',
+              'https://mt2.google.com/vt/lyrs=m&x={x}&y={y}&z={z}',
+              'https://mt3.google.com/vt/lyrs=m&x={x}&y={y}&z={z}',
+            ],
+            tileSize: 256,
+            maxzoom: 20,
+          },
+          'satellite-tiles': {
+            type: 'raster',
+            tiles: [
+              'https://mt0.google.com/vt/lyrs=y&x={x}&y={y}&z={z}',
+              'https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}',
+              'https://mt2.google.com/vt/lyrs=y&x={x}&y={y}&z={z}',
+              'https://mt3.google.com/vt/lyrs=y&x={x}&y={y}&z={z}',
+            ],
+            tileSize: 256,
+            maxzoom: 20,
+          },
+        },
+        layers: [
+          {
+            id: 'dark-streets-layer',
+            type: 'raster',
+            source: 'dark-streets',
+            layout: { visibility: 'visible' },
+          },
+          {
+            id: 'satellite-layer',
+            type: 'raster',
+            source: 'satellite-tiles',
+            layout: { visibility: 'none' },
+          },
+        ],
+      },
+    });
 
-    // Google Maps Road Layer
-    const googleRoadsLayer = L.tileLayer(
-      'https://mt{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}',
-      {
-        maxZoom: 20,
-        subdomains: ['0', '1', '2', '3'],
+    map.on('load', () => {
+      isMapLoadedRef.current = true;
+
+      // 1. Surveyed Roads (Green Corridor)
+      map.addSource('surveyed-roads', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: 'surveyed-roads-casing',
+        type: 'line',
+        source: 'surveyed-roads',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': '#064E3B', 'line-width': 8, 'line-opacity': 0.7 },
+      });
+      map.addLayer({
+        id: 'surveyed-roads-line',
+        type: 'line',
+        source: 'surveyed-roads',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': '#10B981', 'line-width': 5, 'line-opacity': 0.95 },
+      });
+
+      // 2. Live Trip Breadcrumbs (Green Trail as you drive)
+      map.addSource('live-breadcrumbs', {
+        type: 'geojson',
+        data: { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: [] } },
+      });
+      map.addLayer({
+        id: 'live-breadcrumbs-line',
+        type: 'line',
+        source: 'live-breadcrumbs',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': '#10B981', 'line-width': 6, 'line-opacity': 0.98 },
+      });
+
+      // 3. Navigation Route Line (Cyan)
+      map.addSource('route-line', {
+        type: 'geojson',
+        data: { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: [] } },
+      });
+      map.addLayer({
+        id: 'route-outline-layer',
+        type: 'line',
+        source: 'route-line',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': '#00838F', 'line-width': 10, 'line-opacity': 0.95 },
+      });
+      map.addLayer({
+        id: 'route-line-layer',
+        type: 'line',
+        source: 'route-line',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': '#00E5FF', 'line-width': 6, 'line-opacity': 1.0 },
+      });
+
+      // Sync any already-fetched route
+      if (routeCoordsRef.current.length > 1) {
+        const src = map.getSource('route-line') as maplibregl.GeoJSONSource | undefined;
+        src?.setData({
+          type: 'Feature',
+          properties: {},
+          geometry: {
+            type: 'LineString',
+            coordinates: routeCoordsRef.current.map(([lt, ln]) => [ln, lt]),
+          },
+        });
       }
-    ).addTo(map);
-    tileLayerRef.current = googleRoadsLayer;
-
-    // Route Outline & Polyline
-    const routeOutline = L.polyline([], {
-      color: '#00838F',
-      weight: 10,
-      opacity: 0.95,
-      lineCap: 'round',
-      lineJoin: 'round',
-    }).addTo(map);
-    routeOutlineRef.current = routeOutline;
-
-    const routePolyline = L.polyline([], {
-      color: '#00E5FF',
-      weight: 6.5,
-      opacity: 1.0,
-      lineCap: 'round',
-      lineJoin: 'round',
-    }).addTo(map);
-    routeLineRef.current = routePolyline;
-
-    // Accuracy Circle around Vehicle
-    const accCircle = L.circle([validLat, validLon], {
-      radius: 18,
-      color: '#00E5FF',
-      fillColor: '#00B0FF',
-      fillOpacity: 0.15,
-      weight: 1.5,
-    }).addTo(map);
-    accuracyCircleRef.current = accCircle;
-
-    // Vehicle Cursor (3D Car or 3D Bike)
-    const initialIcon = getVehicleIcon(vehicleType, heading || 0);
-    const marker = L.marker([validLat, validLon], { icon: initialIcon, zIndexOffset: 1000 }).addTo(map);
-    vehicleMarkerRef.current = marker;
-
-    // Destination Marker (Google Maps Red Pin with shadow)
-    const destIcon = L.divIcon({
-      className: 'destination-pin',
-      html: `
-        <div style="position: relative; width: 34px; height: 42px; display: flex; flex-direction: column; align-items: center;">
-          <div style="width: 28px; height: 28px; background: #EA4335; border: 2.5px solid #FFFFFF; border-radius: 50% 50% 50% 0; transform: rotate(-45deg); box-shadow: 0 4px 14px rgba(0,0,0,0.55); display: flex; align-items: center; justify-content: center;">
-            <div style="width: 9px; height: 9px; background: #FFFFFF; border-radius: 50%;"></div>
-          </div>
-          <div style="width: 10px; height: 4px; background: rgba(0,0,0,0.3); border-radius: 50%; margin-top: 2px;"></div>
-        </div>
-      `,
-      iconSize: [34, 42],
-      iconAnchor: [17, 38],
     });
 
-    const destMarker = L.marker([destPoint.lat, destPoint.lon], { icon: destIcon }).addTo(map);
-    destinationMarkerRef.current = destMarker;
+    // Vehicle Cursor Marker (3D Car or 3D Bike, aligned with map rotation)
+    const vehicleEl = document.createElement('div');
+    vehicleEl.innerHTML = getVehicleHtml(vehicleType, heading || 0);
+    vehicleElRef.current = vehicleEl;
+    const vMarker = new maplibregl.Marker({ element: vehicleEl, rotationAlignment: 'map' })
+      .setLngLat([validLon, validLat])
+      .addTo(map);
+    vehicleMarkerRef.current = vMarker;
 
-    // Cyan Road Callout Bubble Marker on the Route (like "[Dawood Khan Rd]" in screenshot)
-    const calloutIcon = L.divIcon({
-      className: 'road-callout-pill',
-      html: `
-        <div style="background: #E0F7FA; color: #006064; font-weight: 800; font-size: 11px; padding: 3px 10px; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.4); border: 2px solid #00E5FF; white-space: nowrap; display: flex; align-items: center; gap: 4px;">
-          <span>${destPoint.shortName}</span>
+    // Destination Red Pin Marker
+    const destEl = document.createElement('div');
+    destEl.innerHTML = `
+      <div style="position: relative; width: 34px; height: 42px; display: flex; flex-direction: column; align-items: center;">
+        <div style="width: 28px; height: 28px; background: #EA4335; border: 2.5px solid #FFFFFF; border-radius: 50% 50% 50% 0; transform: rotate(-45deg); box-shadow: 0 4px 14px rgba(0,0,0,0.55); display: flex; align-items: center; justify-content: center;">
+          <div style="width: 9px; height: 9px; background: #FFFFFF; border-radius: 50%;"></div>
         </div>
-      `,
-      iconSize: [120, 26],
-      iconAnchor: [60, 13],
+        <div style="width: 10px; height: 4px; background: rgba(0,0,0,0.3); border-radius: 50%; margin-top: 2px;"></div>
+      </div>
+    `;
+    const dMarker = new maplibregl.Marker({ element: destEl, anchor: 'bottom' })
+      .setLngLat([destPoint.lon, destPoint.lat])
+      .addTo(map);
+    destinationMarkerRef.current = dMarker;
+
+    // Road Callout Pill Marker
+    const calloutEl = document.createElement('div');
+    calloutEl.innerHTML = `
+      <div style="background: #E0F7FA; color: #006064; font-weight: 800; font-size: 11px; padding: 3px 10px; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.4); border: 2px solid #00E5FF; white-space: nowrap; display: flex; align-items: center; gap: 4px;">
+        <span>${destPoint.shortName}</span>
+      </div>
+    `;
+    const cMarker = new maplibregl.Marker({ element: calloutEl, anchor: 'top', offset: [0, 6] })
+      .setLngLat([destPoint.lon, destPoint.lat])
+      .addTo(map);
+    roadCalloutMarkerRef.current = cMarker;
+
+    // Track native user pan / zoom / 360 rotation
+    map.on('dragstart', (e: any) => {
+      if (e?.originalEvent) setIsUserPanned(true);
     });
-    const calloutMarker = L.marker([destPoint.lat, destPoint.lon], { icon: calloutIcon, zIndexOffset: 800 }).addTo(map);
-    roadCalloutMarkerRef.current = calloutMarker;
-
-    // Hazards layer
-    hazardsLayerRef.current = L.layerGroup().addTo(map);
-
-    // Surveyed Roads layer
-    surveyedRoadsLayerRef.current = L.layerGroup().addTo(map);
-
-    // Live trip breadcrumbs (dynamically paints road green as surveyed)
-    const breadcrumbLine = L.polyline([], {
-      color: '#10B981',
-      weight: 6,
-      opacity: 0.95,
-      lineCap: 'round',
-      lineJoin: 'round',
-    }).addTo(map);
-    liveBreadcrumbsLayerRef.current = breadcrumbLine;
-
-    // Track user drag/pan/zoom to show Re-centre button & stop auto-overriding camera
-    const handleUserInteraction = () => {
-      setIsUserPanned(true);
-    };
-    map.on('dragstart', handleUserInteraction);
-    map.on('zoomstart', handleUserInteraction);
-    map.on('touchstart', handleUserInteraction);
-    map.on('movestart', (e: any) => {
-      if (e && e.originalEvent) {
+    map.on('zoomstart', (e: any) => {
+      if (e?.originalEvent) setIsUserPanned(true);
+    });
+    map.on('rotatestart', (e: any) => {
+      if (e?.originalEvent) {
         setIsUserPanned(true);
+        setIsHeadingUp(false);
       }
     });
+    map.on('rotate', () => {
+      setMapBearing(Math.round((map.getBearing() + 360) % 360));
+    });
 
-    // Map click handler for "Choose on Map" mode (only fires when mapPickTarget is active)
-    map.on('click', (e: L.LeafletMouseEvent) => {
+    // Map click handler for "Choose on Map" mode
+    map.on('click', (e: maplibregl.MapMouseEvent) => {
       const target = mapPickTargetRef.current;
       if (!target) return;
 
-      const clickedLat = Number(e.latlng.lat.toFixed(5));
-      const clickedLon = Number(e.latlng.lng.toFixed(5));
+      const clickedLat = Number(e.lngLat.lat.toFixed(5));
+      const clickedLon = Number(e.lngLat.lng.toFixed(5));
 
       const newPoint: NavigationPoint = {
         id: `map_pick_${Date.now()}`,
@@ -587,139 +665,44 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
     });
 
     mapInstanceRef.current = map;
-    setTimeout(() => map.invalidateSize(), 150);
+    setTimeout(() => map.resize(), 150);
 
     return () => {
+      isMapLoadedRef.current = false;
       map.remove();
       mapInstanceRef.current = null;
     };
   }, []);
 
-  // Helper to construct authentic 3D Blue Sedan Car Icon
-  function createCarIcon(carHeading: number) {
-    return L.divIcon({
-      className: 'google-nav-car-cursor',
-      html: `
-        <div style="position: relative; width: 44px; height: 64px; display: flex; align-items: center; justify-content: center; transform: rotate(${carHeading}deg); transition: transform 0.25s ease;">
-          <svg viewBox="0 0 50 86" width="34" height="58" style="filter: drop-shadow(0 6px 12px rgba(0,0,0,0.65));">
-            <!-- Car Body (Deep Cyan / Electric Blue) -->
-            <rect x="7" y="6" width="36" height="74" rx="10" fill="#00A0E9" stroke="#004D80" stroke-width="2" />
-            <!-- Hood Front Slope -->
-            <path d="M 12 18 Q 25 10 38 18" stroke="#38BDF8" stroke-width="2" fill="none" opacity="0.6"/>
-            <!-- Front Windshield -->
-            <path d="M 11 26 L 15 17 L 35 17 L 39 26 Z" fill="#E0F2FE" opacity="0.95" />
-            <!-- Cabin Roof -->
-            <rect x="11" y="27" width="28" height="32" rx="4" fill="#0284C7" />
-            <!-- Sunroof -->
-            <rect x="16" y="32" width="18" height="14" rx="2" fill="#0369A1" stroke="#38BDF8" stroke-width="1" />
-            <!-- Rear Windshield -->
-            <path d="M 11 60 L 15 69 L 35 69 L 39 60 Z" fill="#BAE6FD" opacity="0.9" />
-            <!-- Side Windows -->
-            <rect x="9" y="30" width="2" height="26" rx="1" fill="#E0F2FE" opacity="0.8" />
-            <rect x="39" y="30" width="2" height="26" rx="1" fill="#E0F2FE" opacity="0.8" />
-            <!-- Front Headlights (Bright Yellow) -->
-            <rect x="9" y="6" width="7" height="3" rx="1.5" fill="#FEF08A" />
-            <rect x="34" y="6" width="7" height="3" rx="1.5" fill="#FEF08A" />
-            <!-- Rear Taillights (Red) -->
-            <rect x="9" y="77" width="7" height="3" rx="1.5" fill="#EF4444" />
-            <rect x="34" y="77" width="7" height="3" rx="1.5" fill="#EF4444" />
-            <!-- Side Mirrors -->
-            <rect x="3" y="22" width="4" height="6" rx="2" fill="#0284C7" />
-            <rect x="43" y="22" width="4" height="6" rx="2" fill="#0284C7" />
-          </svg>
-        </div>
-      `,
-      iconSize: [44, 64],
-      iconAnchor: [22, 32],
-    });
-  }
-
-  // Helper to construct authentic 3D Motorcycle / Bike Icon with Rider
-  function createBikeIcon(bikeHeading: number) {
-    return L.divIcon({
-      className: 'google-nav-bike-cursor',
-      html: `
-        <div style="position: relative; width: 44px; height: 64px; display: flex; align-items: center; justify-content: center; transform: rotate(${bikeHeading}deg); transition: transform 0.25s ease;">
-          <svg viewBox="0 0 50 86" width="36" height="62" style="filter: drop-shadow(0 6px 12px rgba(0,0,0,0.75));">
-            <!-- Front Headlight Beam (Bright Yellow Glow) -->
-            <polygon points="25,12 8,-4 42,-4" fill="rgba(254, 240, 138, 0.35)" />
-            
-            <!-- Front Wheel -->
-            <rect x="22" y="6" width="6" height="18" rx="3" fill="#1E293B" stroke="#0F172A" stroke-width="1.5" />
-            
-            <!-- Front Fender / Mudguard -->
-            <rect x="20" y="14" width="10" height="5" rx="2" fill="#0284C7" />
-            
-            <!-- Chrome Handlebars & Grips -->
-            <path d="M 8 23 L 25 25 L 42 23" stroke="#CBD5E1" stroke-width="3" stroke-linecap="round" fill="none" />
-            <rect x="7" y="21" width="4" height="4" rx="1" fill="#0F172A" />
-            <rect x="39" y="21" width="4" height="4" rx="1" fill="#0F172A" />
-            <!-- Side Mirrors -->
-            <circle cx="5" cy="19" r="2.5" fill="#38BDF8" stroke="#0F172A" stroke-width="1" />
-            <circle cx="45" cy="19" r="2.5" fill="#38BDF8" stroke="#0F172A" stroke-width="1" />
-            
-            <!-- Headlamp (Bright Xenon) -->
-            <ellipse cx="25" cy="13" rx="4" ry="2.5" fill="#FEF08A" stroke="#F59E0B" stroke-width="1" />
-
-            <!-- Fuel Tank (Vibrant Emerald / Cyan Metallic) -->
-            <ellipse cx="25" cy="34" rx="9" ry="11" fill="#059669" stroke="#064E3B" stroke-width="2" />
-            <ellipse cx="25" cy="33" rx="5" ry="7" fill="#10B981" />
-            
-            <!-- Rider Leather Jacket / Shoulders -->
-            <path d="M 13 46 Q 25 42 37 46 L 35 62 Q 25 60 15 62 Z" fill="#1E293B" stroke="#0F172A" stroke-width="1.5" />
-            
-            <!-- Rider Helmet (Top-Down with Cyan Visor Glare) -->
-            <ellipse cx="25" cy="46" rx="8" ry="9" fill="#0F172A" stroke="#00E5FF" stroke-width="1.5" />
-            <path d="M 19 43 Q 25 38 31 43" stroke="#38BDF8" stroke-width="3" stroke-linecap="round" fill="none" />
-            <ellipse cx="25" cy="48" rx="4" ry="2" fill="#334155" />
-
-            <!-- Chassis & Seat -->
-            <path d="M 20 62 L 30 62 L 28 75 L 22 75 Z" fill="#0F172A" />
-            
-            <!-- Rear Wheel -->
-            <rect x="21" y="68" width="8" height="15" rx="3.5" fill="#1E293B" stroke="#0F172A" stroke-width="1.5" />
-            
-            <!-- Rear Red LED Brake Light -->
-            <rect x="21" y="77" width="8" height="3" rx="1.5" fill="#EF4444" stroke="#DC2626" stroke-width="0.5" />
-          </svg>
-        </div>
-      `,
-      iconSize: [44, 64],
-      iconAnchor: [22, 32],
-    });
-  }
-
-  // Get active vehicle icon based on selection: Car vs Bike
-  function getVehicleIcon(type: VehicleType = 'four_wheeler', h: number) {
-    if (type === 'two_wheeler') {
-      return createBikeIcon(h);
-    }
-    return createCarIcon(h);
-  }
-
-  // Toggle Map Type (Streets vs Satellite)
+  // Toggle Map Type (Dark Streets vs Satellite)
   const toggleMapType = () => {
-    if (!mapInstanceRef.current || !tileLayerRef.current) return;
-    mapInstanceRef.current.removeLayer(tileLayerRef.current);
-
+    const map = mapInstanceRef.current;
+    if (!map || !isMapLoadedRef.current) return;
     const nextType = mapType === 'streets' ? 'satellite' : 'streets';
     setMapType(nextType);
+    map.setLayoutProperty('dark-streets-layer', 'visibility', nextType === 'streets' ? 'visible' : 'none');
+    map.setLayoutProperty('satellite-layer', 'visibility', nextType === 'satellite' ? 'visible' : 'none');
+  };
 
-    const url =
-      nextType === 'satellite'
-        ? 'https://mt{s}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}'
-        : 'https://mt{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}';
-
-    const newLayer = L.tileLayer(url, {
-      maxZoom: 20,
-      subdomains: ['0', '1', '2', '3'],
-    }).addTo(mapInstanceRef.current);
-    tileLayerRef.current = newLayer;
+  // Helper to push route GeoJSON to MapLibre
+  const updateRouteGeoJson = (coords: [number, number][]) => {
+    routeCoordsRef.current = coords;
+    const map = mapInstanceRef.current;
+    if (!map || !isMapLoadedRef.current) return;
+    const src = map.getSource('route-line') as maplibregl.GeoJSONSource | undefined;
+    src?.setData({
+      type: 'Feature',
+      properties: {},
+      geometry: {
+        type: 'LineString',
+        coordinates: coords.map(([lt, ln]) => [ln, lt]),
+      },
+    });
   };
 
   // Fetch real road route & turn-by-turn steps from OSRM driving engine
   const fetchAndDrawRoute = useCallback(async () => {
-    if (!mapInstanceRef.current || !routeLineRef.current || !routeOutlineRef.current) return;
+    if (!mapInstanceRef.current) return;
 
     const startLat = originPoint.lat;
     const startLon = originPoint.lon;
@@ -738,8 +721,7 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
         const latLngs: [number, number][] = route.geometry.coordinates.map((c: [number, number]) => [c[1], c[0]]);
 
         setRouteCoordinates(latLngs);
-        routeOutlineRef.current.setLatLngs(latLngs);
-        routeLineRef.current.setLatLngs(latLngs);
+        updateRouteGeoJson(latLngs);
 
         const dist = Number((route.distance / 1000).toFixed(1));
         const dur = Math.max(1, Math.round(route.duration / 60));
@@ -784,27 +766,26 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
         }
 
         if (destinationMarkerRef.current) {
-          destinationMarkerRef.current.setLatLng([endLat, endLon]);
+          destinationMarkerRef.current.setLngLat([endLon, endLat]);
         }
 
         if (roadCalloutMarkerRef.current) {
-          roadCalloutMarkerRef.current.setLatLng([endLat, endLon]);
-          const calloutHtml = `
+          roadCalloutMarkerRef.current.setLngLat([endLon, endLat]);
+          const el = roadCalloutMarkerRef.current.getElement();
+          el.innerHTML = `
             <div style="background: #E0F7FA; color: #006064; font-weight: 800; font-size: 11px; padding: 3px 10px; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.4); border: 2px solid #00E5FF; white-space: nowrap; display: flex; align-items: center; gap: 4px;">
               <span>${destPoint.shortName}</span>
             </div>
           `;
-          roadCalloutMarkerRef.current.setIcon(
-            L.divIcon({ className: 'road-callout-pill', html: calloutHtml, iconSize: [120, 26], iconAnchor: [60, 13] })
-          );
         }
 
         // Fit bounds in preview mode ONLY if user hasn't panned & destination changed
         if (isExpanded && !isNavigating && mapInstanceRef.current && !isUserPanned) {
           if (destPoint.id !== lastDestIdRef.current) {
             lastDestIdRef.current = destPoint.id;
-            const bounds = L.latLngBounds(latLngs);
-            mapInstanceRef.current.fitBounds(bounds, { padding: [60, 60], maxZoom: 16 });
+            const bounds = new maplibregl.LngLatBounds([startLon, startLat], [endLon, endLat]);
+            latLngs.forEach(([lt, ln]) => bounds.extend([ln, lt]));
+            mapInstanceRef.current.fitBounds(bounds, { padding: 60, maxZoom: 16 });
           }
         }
         setIsRoutingLoading(false);
@@ -823,11 +804,10 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
     ];
 
     setRouteCoordinates(fallbackPoints);
-    routeOutlineRef.current.setLatLngs(fallbackPoints);
-    routeLineRef.current.setLatLngs(fallbackPoints);
+    updateRouteGeoJson(fallbackPoints);
 
     if (destinationMarkerRef.current) {
-      destinationMarkerRef.current.setLatLng([endLat, endLon]);
+      destinationMarkerRef.current.setLngLat([endLon, endLat]);
     }
 
     const approxDist = Number((calculateDistanceMeters(startLat, startLon, endLat, endLon) / 1000 * 1.25).toFixed(1));
@@ -870,20 +850,18 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
   useEffect(() => {
     if (!mapInstanceRef.current || !vehicleMarkerRef.current) return;
 
-    vehicleMarkerRef.current.setLatLng(activeVehiclePos);
-    if (accuracyCircleRef.current) {
-      accuracyCircleRef.current.setLatLng(activeVehiclePos);
-    }
+    const [vLat, vLon] = activeVehiclePos;
+    vehicleMarkerRef.current.setLngLat([vLon, vLat]);
 
     // Update vehicle icon (Car vs. Bike) and rotation
-    vehicleMarkerRef.current.setIcon(getVehicleIcon(vehicleType, activeHeading));
+    if (vehicleElRef.current) {
+      vehicleElRef.current.innerHTML = getVehicleHtml(vehicleType, activeHeading);
+    }
 
     // Follow vehicle during navigation ONLY if not manually panned
     if (!isUserPanned) {
-      if (isNavigating) {
-        mapInstanceRef.current.panTo(activeVehiclePos, { animate: true });
-      } else if (!isExpanded) {
-        mapInstanceRef.current.panTo(activeVehiclePos, { animate: true });
+      if (isNavigating || !isExpanded) {
+        mapInstanceRef.current.panTo([vLon, vLat], { duration: 250 });
       }
     }
   }, [activeVehiclePos, activeHeading, vehicleType, isNavigating, isUserPanned, isExpanded]);
@@ -938,32 +916,33 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
     if (!map || !isVisible) return;
 
     if (isExpanded) {
-      map.dragging.enable();
-      map.touchZoom.enable();
-      map.scrollWheelZoom.enable();
+      map.dragPan.enable();
+      map.dragRotate.enable();
+      map.touchZoomRotate.enable();
+      map.scrollZoom.enable();
       map.doubleClickZoom.enable();
-      map.boxZoom.enable();
     } else {
-      map.dragging.disable();
-      map.touchZoom.disable();
-      map.scrollWheelZoom.disable();
+      map.dragPan.disable();
+      map.dragRotate.disable();
+      map.touchZoomRotate.disable();
+      map.scrollZoom.disable();
       map.doubleClickZoom.disable();
     }
 
-    map.invalidateSize({ pan: false });
+    map.resize();
     const t = setTimeout(() => {
-      map.invalidateSize({ pan: false });
+      map.resize();
       if (isExpanded && !isNavigating && !isUserPanned) {
         if (destPoint.id !== lastDestIdRef.current) {
           lastDestIdRef.current = destPoint.id;
-          const bounds = L.latLngBounds(
-            [originPoint.lat, originPoint.lon],
-            [destPoint.lat, destPoint.lon]
+          const bounds = new maplibregl.LngLatBounds(
+            [originPoint.lon, originPoint.lat],
+            [destPoint.lon, destPoint.lat]
           );
-          map.fitBounds(bounds, { padding: [60, 60], maxZoom: 16 });
+          map.fitBounds(bounds, { padding: 60, maxZoom: 16 });
         }
       } else if (isExpanded && isNavigating && !isUserPanned) {
-        map.setView(activeVehiclePos, 17, { animate: true });
+        map.easeTo({ center: [activeVehiclePos[1], activeVehiclePos[0]], zoom: 17, duration: 300 });
       }
     }, 250);
 
@@ -1063,7 +1042,11 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
     setIsUserPanned(false);
     setCurrentStepIndex(0);
     if (mapInstanceRef.current) {
-      mapInstanceRef.current.setView(activeVehiclePos, 17, { animate: true });
+      mapInstanceRef.current.easeTo({
+        center: [activeVehiclePos[1], activeVehiclePos[0]],
+        zoom: 17,
+        duration: 400,
+      });
     }
     if (!isVoiceMuted) {
       audioAlertService.speakAlert(`Starting navigation to ${destPoint.shortName}.`, 100, 'low');
@@ -1076,8 +1059,10 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
     setIsSimulatingRide(false);
     setIsUserPanned(false);
     if (mapInstanceRef.current && routeCoordinates.length > 0) {
-      const bounds = L.latLngBounds(routeCoordinates);
-      mapInstanceRef.current.fitBounds(bounds, { padding: [60, 60], maxZoom: 16 });
+      const first = routeCoordinates[0];
+      const bounds = new maplibregl.LngLatBounds([first[1], first[0]], [first[1], first[0]]);
+      routeCoordinates.forEach(([lt, ln]) => bounds.extend([ln, lt]));
+      mapInstanceRef.current.fitBounds(bounds, { padding: 60, maxZoom: 16, bearing: 0, pitch: 0 });
     }
   };
 
@@ -1088,21 +1073,26 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
       setIsUserPanned(true);
     }
     if (routeCoordinates.length > 0) {
-      const bounds = L.latLngBounds(routeCoordinates);
-      mapInstanceRef.current.fitBounds(bounds, { padding: [60, 60], maxZoom: 16 });
+      const first = routeCoordinates[0];
+      const bounds = new maplibregl.LngLatBounds([first[1], first[0]], [first[1], first[0]]);
+      routeCoordinates.forEach(([lt, ln]) => bounds.extend([ln, lt]));
+      mapInstanceRef.current.fitBounds(bounds, { padding: 60, maxZoom: 16 });
     } else {
-      const bounds = L.latLngBounds(
-        [originPoint.lat, originPoint.lon],
-        [destPoint.lat, destPoint.lon]
+      const bounds = new maplibregl.LngLatBounds(
+        [originPoint.lon, originPoint.lat],
+        [destPoint.lon, destPoint.lat]
       );
-      mapInstanceRef.current.fitBounds(bounds, { padding: [60, 60], maxZoom: 16 });
+      mapInstanceRef.current.fitBounds(bounds, { padding: 60, maxZoom: 16 });
     }
   };
 
   // Sync Hazards to Map Layer
   useEffect(() => {
-    if (!hazardsLayerRef.current) return;
-    hazardsLayerRef.current.clearLayers();
+    const map = mapInstanceRef.current;
+    if (!map) return;
+
+    hazardMarkersRef.current.forEach((m) => m.remove());
+    hazardMarkersRef.current = [];
 
     hazards.forEach((hazard) => {
       const hLat = Number(hazard.lat ?? (hazard as any).latitude);
@@ -1110,16 +1100,12 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
       if (!Number.isFinite(hLat) || !Number.isFinite(hLon)) return;
 
       const isSevere = hazard.severity === 'critical' || (hazard.severity as string) === 'high';
-      const hazardIcon = L.divIcon({
-        className: 'hazard-map-pin',
-        html: `
-          <div style="background: ${isSevere ? '#EF4444' : '#F59E0B'}; width: 22px; height: 22px; border-radius: 50%; border: 2px solid white; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 8px rgba(0,0,0,0.4);">
-            <span style="color: white; font-size: 11px; font-weight: 900;">⚠</span>
-          </div>
-        `,
-        iconSize: [22, 22],
-        iconAnchor: [11, 11],
-      });
+      const el = document.createElement('div');
+      el.innerHTML = `
+        <div style="background: ${isSevere ? '#EF4444' : '#F59E0B'}; width: 22px; height: 22px; border-radius: 50%; border: 2px solid white; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 8px rgba(0,0,0,0.4); cursor: pointer;">
+          <span style="color: white; font-size: 11px; font-weight: 900;">⚠</span>
+        </div>
+      `;
 
       const depthVal = hazard.estimatedDepthCm != null
         ? `${hazard.estimatedDepthCm} cm`
@@ -1130,8 +1116,7 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
       const riskVal = hazard.riskFactor || (hazard.severity === 'critical' ? 'HIGH' : hazard.severity === 'medium' ? 'MEDIUM' : 'LOW');
       const pinColor = isSevere ? '#EF4444' : '#F59E0B';
 
-      const marker = L.marker([hLat, hLon], { icon: hazardIcon });
-      marker.bindPopup(`
+      const popup = new maplibregl.Popup({ offset: 14 }).setHTML(`
         <div style="font-family: sans-serif; font-size: 11px; padding: 3px; min-width: 140px;">
           <div style="font-weight: 800; text-transform: uppercase; color: #0F172A; margin-bottom: 3px;">
             <span style="display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: ${pinColor}; margin-right: 4px;"></span>
@@ -1143,125 +1128,124 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
           </div>
         </div>
       `);
-      hazardsLayerRef.current?.addLayer(marker);
+
+      const marker = new maplibregl.Marker({ element: el })
+        .setLngLat([hLon, hLat])
+        .setPopup(popup)
+        .addTo(map);
+      hazardMarkersRef.current.push(marker);
     });
   }, [hazards]);
 
   // Sync Real Surveyed Roads Network (Color-coded green; unsurveyed roads remain 100% blank)
   useEffect(() => {
-    if (!mapInstanceRef.current || !surveyedRoadsLayerRef.current) return;
-    surveyedRoadsLayerRef.current.clearLayers();
+    const map = mapInstanceRef.current;
+    if (!map || !isMapLoadedRef.current) return;
+    const src = map.getSource('surveyed-roads') as maplibregl.GeoJSONSource | undefined;
+    if (!src) return;
 
-    if (!showSurveyedLayer) return;
-
-    if (pastSurveyedPaths && pastSurveyedPaths.length > 0) {
-      pastSurveyedPaths.forEach((path, idx) => {
-        if (!path || path.length < 2) return;
-
-        const cleanPath: [number, number][] = path
-          .map((pt: any) => {
-            if (Array.isArray(pt)) {
-              const lat = Number(pt[0]);
-              const lon = Number(pt[1]);
-              return Number.isFinite(lat) && Number.isFinite(lon) ? ([lat, lon] as [number, number]) : null;
-            }
-            const lat = Number(pt?.lat ?? pt?.latitude);
-            const lon = Number(pt?.lon ?? pt?.longitude);
-            return Number.isFinite(lat) && Number.isFinite(lon) ? ([lat, lon] as [number, number]) : null;
-          })
-          .filter((pt): pt is [number, number] => pt !== null);
-
-        if (cleanPath.length < 2) return;
-
-        // Outer glow casing
-        const casing = L.polyline(cleanPath, {
-          color: '#064E3B',
-          weight: 8,
-          opacity: 0.65,
-          lineCap: 'round',
-          lineJoin: 'round',
-        });
-
-        // Crisp emerald green survey line
-        const line = L.polyline(cleanPath, {
-          color: '#10B981',
-          weight: 5,
-          opacity: 0.95,
-          lineCap: 'round',
-          lineJoin: 'round',
-        });
-
-        line.bindPopup(`
-          <div style="font-family: system-ui, sans-serif; padding: 4px;">
-            <b style="color: #059669;">✓ Surveyed Road Corridor</b>
-            <div style="font-size: 11px; color: #475569; margin-top: 2px;">
-              Real verified GPS survey pass #${idx + 1}
-            </div>
-          </div>
-        `);
-
-        surveyedRoadsLayerRef.current?.addLayer(casing);
-        surveyedRoadsLayerRef.current?.addLayer(line);
-      });
+    if (!showSurveyedLayer || !pastSurveyedPaths || pastSurveyedPaths.length === 0) {
+      src.setData({ type: 'FeatureCollection', features: [] });
+      return;
     }
-  }, [showSurveyedLayer, pastSurveyedPaths]);
 
-  // Sync Live Trip Breadcrumbs (Dynamic road surveying - paints road in green as you drive)
-  useEffect(() => {
-    if (!liveBreadcrumbsLayerRef.current) return;
-    if (isRecordingTrip && tripBreadcrumbs && tripBreadcrumbs.length > 0) {
-      const cleanBreadcrumbs: [number, number][] = tripBreadcrumbs
+    const features: any[] = [];
+    pastSurveyedPaths.forEach((path, idx) => {
+      if (!path || path.length < 2) return;
+      const cleanCoords: [number, number][] = path
         .map((pt: any) => {
           if (Array.isArray(pt)) {
             const lat = Number(pt[0]);
             const lon = Number(pt[1]);
-            return Number.isFinite(lat) && Number.isFinite(lon) ? ([lat, lon] as [number, number]) : null;
+            return Number.isFinite(lat) && Number.isFinite(lon) ? ([lon, lat] as [number, number]) : null;
           }
           const lat = Number(pt?.lat ?? pt?.latitude);
           const lon = Number(pt?.lon ?? pt?.longitude);
-          return Number.isFinite(lat) && Number.isFinite(lon) ? ([lat, lon] as [number, number]) : null;
+          return Number.isFinite(lat) && Number.isFinite(lon) ? ([lon, lat] as [number, number]) : null;
         })
         .filter((pt): pt is [number, number] => pt !== null);
 
-      if (cleanBreadcrumbs.length > 0) {
-        liveBreadcrumbsLayerRef.current.setStyle({
-          color: '#10B981',
-          weight: 6,
-          opacity: 0.95,
+      if (cleanCoords.length >= 2) {
+        features.push({
+          type: 'Feature',
+          properties: { idx },
+          geometry: { type: 'LineString', coordinates: cleanCoords },
         });
-        liveBreadcrumbsLayerRef.current.setLatLngs(cleanBreadcrumbs);
+      }
+    });
+
+    src.setData({ type: 'FeatureCollection', features });
+  }, [showSurveyedLayer, pastSurveyedPaths]);
+
+  // Sync Live Trip Breadcrumbs (Dynamic road surveying - paints road in green as you drive)
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    if (!map || !isMapLoadedRef.current) return;
+    const src = map.getSource('live-breadcrumbs') as maplibregl.GeoJSONSource | undefined;
+    if (!src) return;
+
+    if (isRecordingTrip && tripBreadcrumbs && tripBreadcrumbs.length > 1) {
+      const cleanCoords: [number, number][] = tripBreadcrumbs
+        .map((pt: any) => {
+          if (Array.isArray(pt)) {
+            const lat = Number(pt[0]);
+            const lon = Number(pt[1]);
+            return Number.isFinite(lat) && Number.isFinite(lon) ? ([lon, lat] as [number, number]) : null;
+          }
+          const lat = Number(pt?.lat ?? pt?.latitude);
+          const lon = Number(pt?.lon ?? pt?.longitude);
+          return Number.isFinite(lat) && Number.isFinite(lon) ? ([lon, lat] as [number, number]) : null;
+        })
+        .filter((pt): pt is [number, number] => pt !== null);
+
+      if (cleanCoords.length > 1) {
+        src.setData({
+          type: 'Feature',
+          properties: {},
+          geometry: { type: 'LineString', coordinates: cleanCoords },
+        });
         return;
       }
     }
-    liveBreadcrumbsLayerRef.current.setLatLngs([]);
+
+    src.setData({
+      type: 'Feature',
+      properties: {},
+      geometry: { type: 'LineString', coordinates: [] },
+    });
   }, [tripBreadcrumbs, isRecordingTrip]);
 
   // Re-centre Camera on Vehicle
   const handleRecenter = () => {
     setIsUserPanned(false);
     if (mapInstanceRef.current) {
-      mapInstanceRef.current.setView(activeVehiclePos, 18, { animate: true });
+      mapInstanceRef.current.easeTo({
+        center: [activeVehiclePos[1], activeVehiclePos[0]],
+        zoom: 17.5,
+        duration: 400,
+      });
     }
   };
 
   // Adjust route appearance and camera when toggling active navigation
   useEffect(() => {
-    if (!mapInstanceRef.current) return;
+    const map = mapInstanceRef.current;
+    if (!map || !isMapLoadedRef.current) return;
     if (isNavigating) {
-      if (routeOutlineRef.current) {
-        routeOutlineRef.current.setStyle({ color: '#00838F', weight: 10, opacity: 0.95 });
-      }
-      if (routeLineRef.current) {
-        routeLineRef.current.setStyle({ color: '#00E5FF', weight: 6.5, opacity: 1.0 });
-      }
-      mapInstanceRef.current.setView(activeVehiclePos, 18, { animate: true });
+      map.setPaintProperty('route-outline-layer', 'line-color', '#00838F');
+      map.setPaintProperty('route-outline-layer', 'line-width', 10);
+      map.setPaintProperty('route-line-layer', 'line-color', '#00E5FF');
+      map.setPaintProperty('route-line-layer', 'line-width', 6.5);
+      map.easeTo({
+        center: [activeVehiclePos[1], activeVehiclePos[0]],
+        zoom: 17.5,
+        duration: 400,
+      });
     } else {
-      if (routeOutlineRef.current) {
-        routeOutlineRef.current.setStyle({ color: '#1A73E8', weight: 7, opacity: 0.95 });
-      }
-      if (routeLineRef.current) {
-        routeLineRef.current.setStyle({ color: '#4285F4', weight: 4.5, opacity: 1.0 });
-      }
+      map.setPaintProperty('route-outline-layer', 'line-color', '#1A73E8');
+      map.setPaintProperty('route-outline-layer', 'line-width', 7);
+      map.setPaintProperty('route-line-layer', 'line-color', '#4285F4');
+      map.setPaintProperty('route-line-layer', 'line-width', 4.5);
     }
   }, [isNavigating]);
 
@@ -1593,53 +1577,23 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
           </div>
         )}
 
-        {/* ================= PERSISTENT MAP VIEWPORT (FULL BLEED BACKGROUND ACROSS EVERY CORNER) ================= */}
+        {/* ================= PERSISTENT 60FPS WEBGL MAP VIEWPORT (FULL BLEED, NATIVE 360° ROTATION) ================= */}
         <div
           className={
             isExpanded
               ? 'absolute inset-0 w-full h-full overflow-hidden'
               : 'flex-1 relative w-full h-full min-h-0 overflow-hidden'
           }
-          onTouchStart={handleTouchStart}
-          onTouchMove={handleTouchMove}
-          onTouchEnd={handleTouchEnd}
         >
-          {/* Rotated Map Canvas: 160vmax ensures that at ANY angle (0° to 360°), every corner and edge of the screen is 100% covered with ZERO gaps */}
           <div
-            style={
-              isExpanded
-                ? {
-                    position: 'absolute',
-                    width: '160vmax',
-                    height: '160vmax',
-                    top: '50%',
-                    left: '50%',
-                    transform: `translate(-50%, -50%) rotate(${mapBearing}deg)`,
-                    transformOrigin: 'center center',
-                    transition: isGestureRotating ? 'none' : 'transform 0.25s cubic-bezier(0.2, 0, 0, 1)',
-                    touchAction: 'none',
-                  }
-                : {
-                    position: 'absolute',
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    width: '100%',
-                    height: '100%',
-                    touchAction: 'none',
-                  }
-            }
-          >
-            <div
-              ref={mapContainerRef}
-              className="w-full h-full"
-              style={{
-                width: '100%',
-                height: '100%',
-              }}
-            />
-          </div>
+            ref={mapContainerRef}
+            className="w-full h-full absolute inset-0"
+            style={{
+              width: '100%',
+              height: '100%',
+              touchAction: 'none',
+            }}
+          />
 
           {/* ================= FLOATING ROAD SURVEY COVERAGE PILL (NAV MODE ONLY) ================= */}
           {isExpanded && isNavigating && (

@@ -115,7 +115,7 @@ export const HazardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [selectedHazard, setSelectedHazard] = useState<Hazard | null>(null);
   const [userRole, setUserRole] = useState<UserRole>('admin');
-  const [isSimulating, setIsSimulating] = useState<boolean>(true);
+  const [isSimulating, setIsSimulating] = useState<boolean>(false);
   const [isSyncingCloud, setIsSyncingCloud] = useState<boolean>(false);
   const [isRetraining, setIsRetraining] = useState<boolean>(false);
 
@@ -207,10 +207,15 @@ export const HazardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
   }, []);
 
-  // Total surveyed kilometers dynamically summed across all surveyed areas
+  // Total surveyed kilometers dynamically summed ONLY from genuine recorded survey trips
   const totalSurveyedKm = useMemo(() => {
-    return Number(WARDS_DATA.reduce((acc, w) => acc + (w.surveyedKm || 0), 0).toFixed(1));
-  }, []);
+    const tripRecords = trainingImages.filter((r) => r.hazardId.startsWith('survey_trip_'));
+    const total = tripRecords.reduce((acc, r) => {
+      const box = r.boundingBox as any;
+      return acc + (Number(box?.distanceKm) || 0);
+    }, 0);
+    return Number(total.toFixed(1));
+  }, [trainingImages]);
 
   // Area-Wise survey and pothole distribution statistics
   const areaStats: AreaSurveyStats[] = useMemo(() => {

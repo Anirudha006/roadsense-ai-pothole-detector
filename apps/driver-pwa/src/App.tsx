@@ -52,7 +52,7 @@ export const App: React.FC = () => {
   const [cameraFacing, setCameraFacing] = useState<'environment' | 'user'>('environment');
   const [detectionMode, setDetectionMode] = useState<DetectionMode>('camera');
   const [vehicleType, setVehicleType] = useState<VehicleType>('four_wheeler');
-  const [routeStatus, setRouteStatus] = useState<RouteSurveyStatus>('surveyed');
+  const [routeStatus, setRouteStatus] = useState<RouteSurveyStatus>('unsurveyed');
 
   // Corner Google Map expansion toggle (Default to true: Google Map is the primary first screen)
   const [isCornerMapExpanded, setIsCornerMapExpanded] = useState(true);
@@ -156,7 +156,9 @@ export const App: React.FC = () => {
               .filter((c): c is [number, number] => c !== null);
           })
           .filter((p) => p.length > 1);
-        setPastSurveyedPaths(paths);
+        const cloudRoutes = await DriverCloudSyncService.fetchSurveyedRoutes();
+        const cloudPaths = cloudRoutes.map((r) => r.path).filter((p) => p.length > 1);
+        setPastSurveyedPaths([...paths, ...cloudPaths]);
       } catch (e) {
         console.warn('Failed to load past survey trips:', e);
       }
@@ -176,6 +178,8 @@ export const App: React.FC = () => {
       // Suppress alerts if stationary (< 10 km/h) or desk handling
       if (gps.speedKmh < 10) return;
 
+      const isRecordBreaker = classification.magnitudeG >= 3.0;
+      const hazardClass: 'pothole' = 'pothole';
       const severity: SeverityLevel = classification.magnitudeG > 2.0 ? 'critical' : 'medium';
 
       // Evaluate Risk Factor Alert Filter
@@ -185,7 +189,7 @@ export const App: React.FC = () => {
 
       const alertObj: ActiveAlert = {
         id: `vib_alert_${Date.now()}`,
-        hazardClass: 'pothole',
+        hazardClass,
         distanceMeters: 5,
         severity,
         confidence: classification.confidence,
@@ -195,7 +199,7 @@ export const App: React.FC = () => {
       setActiveAlert(alertObj);
 
       if (settings.voiceAlertsEnabled) {
-        audioAlertService.speakAlert('pothole', 5, alertObj.severity, alertObj.id);
+        audioAlertService.speakAlert(hazardClass, 5, alertObj.severity, alertObj.id);
       } else if (settings.soundChimeEnabled) {
         audioAlertService.playChime(alertObj.severity);
       }
@@ -210,7 +214,7 @@ export const App: React.FC = () => {
           id: `vib_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
           lat: gps.lat,
           lon: gps.lon,
-          class: 'pothole',
+          class: hazardClass,
           severity: alertObj.severity,
           severityScore: Math.round(classification.magnitudeG * 40),
           confidence: classification.confidence,
