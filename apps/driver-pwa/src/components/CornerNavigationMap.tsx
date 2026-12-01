@@ -201,6 +201,9 @@ interface CornerNavigationMapProps {
   // Risk Factor Alert Filter
   riskFactorFilter?: 'high_only' | 'medium_high' | 'all';
   onCycleRiskFilter?: () => void;
+  // Two App Sections: Survey Mode (Camera + G-Force + Cloud Geotag) vs Normal Mode (Google Maps + Real Ahead Warnings)
+  appSectionMode?: 'survey' | 'normal';
+  onChangeAppSectionMode?: (mode: 'survey' | 'normal') => void;
 }
 
 export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
@@ -224,6 +227,8 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
   onToggleVehicleType,
   riskFactorFilter = 'high_only',
   onCycleRiskFilter,
+  appSectionMode = 'survey',
+  onChangeAppSectionMode,
 }) => {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<maplibregl.Map | null>(null);
@@ -1474,7 +1479,34 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
                 </span>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {onChangeAppSectionMode && (
+                  <div className="inline-flex items-center bg-[#1E293B] rounded-full p-0.5 border border-slate-700">
+                    <button
+                      onClick={() => onChangeAppSectionMode('normal')}
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold transition-all cursor-pointer ${
+                        appSectionMode === 'normal'
+                          ? 'bg-blue-600 text-white shadow-sm'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                      title="Normal Mode: Clean Google Maps with real Pothole Ahead warnings"
+                    >
+                      🗺️ Normal
+                    </button>
+                    <button
+                      onClick={() => onChangeAppSectionMode('survey')}
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold transition-all cursor-pointer ${
+                        appSectionMode === 'survey'
+                          ? 'bg-emerald-600 text-white shadow-sm'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                      title="Survey Mode: Camera + G-Force + Cloud Geotagging"
+                    >
+                      📡 Survey
+                    </button>
+                  </div>
+                )}
+
                 <button
                   onClick={onToggleVehicleType}
                   className="px-2 py-0.5 rounded-full bg-[#1E293B] hover:bg-slate-700 text-[10px] font-bold text-slate-200 border border-slate-700 flex items-center gap-1 active:scale-95 transition-all"
@@ -1894,7 +1926,7 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
             </div>
 
             <div className="flex items-center gap-2">
-              {onSwitchToCamera && (
+              {appSectionMode === 'survey' && onSwitchToCamera && (
                 <button
                   onClick={onSwitchToCamera}
                   className="p-2.5 rounded-full bg-[#1E293B] hover:bg-[#334155] text-slate-300 flex items-center gap-1 text-xs font-bold active:scale-95 transition-all border border-slate-700"
@@ -1905,7 +1937,7 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
                 </button>
               )}
 
-              {onStartTrip && (
+              {appSectionMode === 'survey' && onStartTrip && (
                 <button
                   onClick={isRecordingTrip ? onStopTrip : onStartTrip}
                   className={`px-3 py-2.5 rounded-full text-xs font-black flex items-center gap-1.5 shadow-md active:scale-95 transition-all ${

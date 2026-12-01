@@ -65,6 +65,7 @@ export class DriverCloudSyncService {
 
   /**
    * Sync a genuine surveyed road trip path (green corridor) to Supabase
+   * Uses PATCH-then-POST so it works cleanly without requiring a unique constraint on hazard_id
    */
   static async syncSurveyedRoute(
     tripId: string,
@@ -73,10 +74,11 @@ export class DriverCloudSyncService {
   ): Promise<boolean> {
     if (!path || path.length < 2) return false;
     try {
+      const normalizedId = tripId.startsWith('survey_trip_') ? tripId : `survey_trip_${tripId}`;
       const lastPt = path[path.length - 1];
       const pointWkt = `POINT(${lastPt[1]} ${lastPt[0]})`;
       const payload = {
-        hazard_id: `survey_trip_${tripId}`,
+        hazard_id: normalizedId,
         image_url: `survey://trip/${tripId}`,
         gps_location: pointWkt,
         latitude: lastPt[0],
@@ -94,18 +96,74 @@ export class DriverCloudSyncService {
         yolo_label: `survey_route ${distanceKm.toFixed(2)}km`,
       };
 
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/pothole_training_images?on_conflict=hazard_id`, {
+      // 1. Try PATCH existing trip row first
+      const patchRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/pothole_training_images?hazard_id=eq.${encodeURIComponent(normalizedId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            ...this.getHeaders(),
+            Prefer: 'return=representation',
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+
+      if (patchRes.ok) {
+        const updatedRows = await patchRes.json();
+        if (Array.isArray(updatedRows) && updatedRows.length > 0) {
+          return true;
+        }
+      }
+
+      // 2. Insert new trip row if none existed yet
+      const postRes = await fetch(`${SUPABASE_URL}/rest/v1/pothole_training_images`, {
         method: 'POST',
-        headers: {
-          ...this.getHeaders(),
-          Prefer: 'resolution=merge-duplicates,return=minimal',
-        },
+        headers: this.getHeaders(),
         body: JSON.stringify(payload),
       });
 
-      return res.ok;
+      return postRes.ok;
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * Fetch genuine surveyed potholes from Supabase for real Normal Mode ahead-warnings
+   */
+  static async fetchCloudHazards(): Promise<any[]> {
+    try {
+      const res = await fetch(
+        `${SUPABASE_URL}/rest/v1/pothole_training_images?hazard_id=not.like.survey_trip_*&order=created_at.desc&limit=200`,
+        {
+          method: 'GET',
+          headers: {
+            apikey: SUPABASE_ANON_KEY,
+            Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+          },
+        }
+      );
+      if (!res.ok) return [];
+      const rows = await res.json();
+      return (rows || []).map((r: any) => ({
+        id: r.hazard_id || r.id,
+        lat: Number(r.latitude),
+        lon: Number(r.longitude),
+        class: r.yolo_label?.includes('water') ? 'waterlogging' : r.yolo_label?.includes('crack') ? 'crack' : 'pothole',
+        severity: r.severity || 'medium',
+        severityScore: r.severity === 'critical' ? 90 : r.severity === 'high' ? 75 : 55,
+        confidence: Number(r.confidence || 0.85),
+        speedKmh: Number(r.speed_kmh || 0),
+        heading: Number(r.heading || 0),
+        firstSeen: r.created_at ? new Date(r.created_at).getTime() : Date.now(),
+        lastSeen: r.created_at ? new Date(r.created_at).getTime() : Date.now(),
+        verificationCount: 1,
+        status: 'reported',
+        imageUrl: r.image_url,
+      }));
+    } catch {
+      return [];
     }
   }
 

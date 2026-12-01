@@ -93,7 +93,8 @@ class AudioAlertService {
     severity: 'low' | 'medium' | 'critical',
     hazardId?: string,
     depthCm?: number,
-    riskFactor?: string
+    riskFactor?: string,
+    mode: 'survey' | 'normal' = 'survey'
   ) {
     if (this.isMuted) return;
 
@@ -120,7 +121,18 @@ class AudioAlertService {
     let phrase = '';
     let langCode = 'en-US';
 
-    if (this.language === 'kn') {
+    if (mode === 'normal') {
+      if (this.language === 'kn') {
+        langCode = 'kn-IN';
+        phrase = 'ಮುಂದೆ ರಸ್ತೆ ಗುಂಡಿ ಇದೆ. ದಯವಿಟ್ಟು ವಾಹನದ ವೇಗವನ್ನು ಕಡಿಮೆ ಮಾಡಿ.';
+      } else if (this.language === 'hi') {
+        langCode = 'hi-IN';
+        phrase = 'आगे गड्ढा है। कृपया अपने वाहन की गति कम करें।';
+      } else {
+        langCode = 'en-US';
+        phrase = 'Pothole ahead. Please slow down your vehicle speed.';
+      }
+    } else if (this.language === 'kn') {
       langCode = 'kn-IN';
       phrase = depthRounded > 0
         ? `ಎಚ್ಚರಿಕೆ! ${distRounded} ಮೀಟರ್ ದೂರದಲ್ಲಿ ${depthRounded} ಸೆಂಟಿಮೀಟರ್ ಆಳದ ರಸ್ತೆ ಗುಂಡಿ ಇದೆ.`
@@ -132,7 +144,11 @@ class AudioAlertService {
         : `सावधान! ${distRounded} मीटर आगे गड्ढा है.`;
     } else {
       langCode = 'en-US';
-      const label = hazardClass.includes('crack') ? 'crack' : 'pothole';
+      const label = hazardClass.includes('water')
+        ? 'Water'
+        : hazardClass.includes('crack')
+        ? 'Crack'
+        : 'Pothole';
       const riskPrefix = riskFactor === 'HIGH' || severity === 'critical' ? 'High risk ' : '';
       phrase = depthRounded > 0
         ? `Warning! ${riskPrefix}${label} detected, ${distRounded} meters ahead, ${depthRounded} centimeters deep.`

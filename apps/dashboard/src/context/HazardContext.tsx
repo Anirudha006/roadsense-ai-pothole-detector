@@ -163,12 +163,15 @@ export const HazardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (!isMounted || !cloudRecords || cloudRecords.length === 0) return;
 
         setTrainingImages((prev) => {
-          const existingIds = new Set(prev.map((r) => r.hazardId));
-          const newItems: TrainingImageRecord[] = [];
+          const byHazardId = new Map(prev.map((r) => [r.hazardId, r]));
+          let changed = false;
 
           for (const cr of cloudRecords) {
-            if (!existingIds.has(cr.hazard_id)) {
-              newItems.push({
+            const existing = byHazardId.get(cr.hazard_id);
+            const isSurveyTrip = typeof cr.hazard_id === 'string' && cr.hazard_id.startsWith('survey_trip_');
+
+            if (!existing) {
+              byHazardId.set(cr.hazard_id, {
                 id: cr.id || `train-${cr.hazard_id}`,
                 hazardId: cr.hazard_id,
                 imageUrl: cr.image_url,
@@ -186,14 +189,67 @@ export const HazardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 cloudStorageUrl: cr.image_url,
                 yoloAnnotation: cr.yolo_label || '0 0.46 0.52 0.38 0.36',
               });
+              changed = true;
+            } else if (isSurveyTrip) {
+              const oldLen = Array.isArray((existing.boundingBox as any)?.path)
+                ? (existing.boundingBox as any).path.length
+                : 0;
+              const newLen = Array.isArray(cr.bbox?.path) ? cr.bbox.path.length : 0;
+              const oldDist = Number((existing.boundingBox as any)?.distanceKm || 0);
+              const newDist = Number(cr.bbox?.distanceKm || 0);
+              if (newLen > oldLen || newDist > oldDist) {
+                byHazardId.set(cr.hazard_id, {
+                  ...existing,
+                  lat: cr.latitude,
+                  lon: cr.longitude,
+                  boundingBox: cr.bbox,
+                  yoloAnnotation: cr.yolo_label || existing.yoloAnnotation,
+                });
+                changed = true;
+              }
             }
           }
 
-          if (newItems.length > 0) {
-            return [...newItems, ...prev];
-          }
-          return prev;
+          return changed ? Array.from(byHazardId.values()) : prev;
         });
+
+        // Also merge real mobile hazard detections (det_*, vib_*) onto the Admin Portal map
+        const realMobileHazards: Hazard[] = cloudRecords
+          .filter(
+            (cr: any) =>
+              typeof cr.hazard_id === 'string' &&
+              !cr.hazard_id.startsWith('survey_trip_') &&
+              !cr.hazard_id.startsWith('haz-mys-')
+          )
+          .map((cr: any) => ({
+            id: cr.hazard_id,
+            lat: Number(cr.latitude),
+            lon: Number(cr.longitude),
+            class: (cr.yolo_label?.includes('crack') ? 'alligator_crack' : 'pothole') as Hazard['class'],
+            severity: (cr.severity || 'medium') as SeverityLevel,
+            severityScore: cr.severity === 'critical' ? 92 : cr.severity === 'high' ? 78 : 55,
+            confidence: Number(cr.confidence || 0.85),
+            speedKmh: Number(cr.speed_kmh || 0),
+            heading: Number(cr.heading || 0),
+            firstSeen: cr.created_at ? new Date(cr.created_at).getTime() : Date.now(),
+            lastSeen: cr.created_at ? new Date(cr.created_at).getTime() : Date.now(),
+            verificationCount: 1,
+            status: 'reported',
+            wardId: 'ward-06',
+            wardName: 'Mysuru Live Field Survey',
+            address: `${Number(cr.latitude).toFixed(5)}, ${Number(cr.longitude).toFixed(5)}`,
+            imageUrl: cr.image_url,
+            estimatedAreaM2: 0.35,
+            reporterHash: 'mobile_field_unit',
+          }));
+
+        if (realMobileHazards.length > 0) {
+          setHazards((prev) => {
+            const existingIds = new Set(prev.map((h) => h.id));
+            const additions = realMobileHazards.filter((h) => !existingIds.has(h.id));
+            return additions.length > 0 ? [...additions, ...prev] : prev;
+          });
+        }
       } catch (err) {
         // Quiet fallback
       }

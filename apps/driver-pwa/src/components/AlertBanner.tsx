@@ -14,6 +14,7 @@ export interface ActiveAlert {
   widthCm?: number;
   lengthCm?: number;
   riskFactor?: RiskFactor;
+  subtitle?: string;
 }
 
 interface AlertBannerProps {
@@ -52,7 +53,7 @@ export const AlertBanner: React.FC<AlertBannerProps> = ({
   const areaVal = alert.estimatedAreaM2 != null ? `${Number(alert.estimatedAreaM2).toFixed(2)} m²` : '0.35 m²';
 
   return (
-    <div className="fixed top-14 left-4 right-4 z-50 max-w-lg mx-auto animate-slide-down select-none">
+    <div className="fixed top-14 left-4 right-4 z-[200] max-w-lg mx-auto animate-slide-down select-none">
       <div
         className={`${bgColor} ${textColor} p-3.5 sm:p-4 rounded-2xl shadow-alert flex items-center justify-between border border-white/20`}
         role="alert"
@@ -82,7 +83,9 @@ export const AlertBanner: React.FC<AlertBannerProps> = ({
               <span className="text-2xl font-black font-sans">
                 {Math.round(alert.distanceMeters)} m
               </span>
-              <span className="text-xs text-white/80 font-medium">estimated ahead</span>
+              <span className="text-xs text-white/90 font-semibold">
+                {alert.subtitle || 'estimated ahead'}
+              </span>
             </div>
 
             {/* Real-world Depth, Area & Dimensions Strip */}

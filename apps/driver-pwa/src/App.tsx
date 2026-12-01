@@ -54,6 +54,9 @@ export const App: React.FC = () => {
   const [vehicleType, setVehicleType] = useState<VehicleType>('four_wheeler');
   const [routeStatus, setRouteStatus] = useState<RouteSurveyStatus>('unsurveyed');
 
+  // Two App Sections: 'survey' (Camera + G-Force + Cloud Geotag) vs 'normal' (Clean Google Maps + Real Ahead Warnings)
+  const [appSectionMode, setAppSectionMode] = useState<'survey' | 'normal'>('survey');
+
   // Corner Google Map expansion toggle (Default to true: Google Map is the primary first screen)
   const [isCornerMapExpanded, setIsCornerMapExpanded] = useState(true);
 
@@ -156,6 +159,33 @@ export const App: React.FC = () => {
               .filter((c): c is [number, number] => c !== null);
           })
           .filter((p) => p.length > 1);
+        // Auto-sync any locally recorded trips (e.g. from earlier drives) to Supabase so Admin Portal shows them
+        for (const t of trips) {
+          const pts = (t.path || (t as any).breadcrumbs || []) as any[];
+          const coords = pts
+            .map((p: any) => {
+              if (Array.isArray(p)) {
+                const lat = Number(p[0]);
+                const lon = Number(p[1]);
+                return Number.isFinite(lat) && Number.isFinite(lon) ? ([lat, lon] as [number, number]) : null;
+              }
+              const lat = Number(p?.lat ?? p?.latitude);
+              const lon = Number(p?.lon ?? p?.longitude);
+              return Number.isFinite(lat) && Number.isFinite(lon) ? ([lat, lon] as [number, number]) : null;
+            })
+            .filter((c): c is [number, number] => c !== null);
+          if (coords.length > 1 && t.syncStatus !== 'synced') {
+            const ok = await DriverCloudSyncService.syncSurveyedRoute(
+              t.id,
+              coords,
+              (t.totalDistanceMeters || 0) / 1000
+            );
+            if (ok) {
+              await localStorageService.saveTrip({ ...t, syncStatus: 'synced' }).catch(() => {});
+            }
+          }
+        }
+
         const cloudRoutes = await DriverCloudSyncService.fetchSurveyedRoutes();
         const cloudPaths = cloudRoutes.map((r) => r.path).filter((p) => p.length > 1);
         setPastSurveyedPaths([...paths, ...cloudPaths]);
@@ -172,9 +202,10 @@ export const App: React.FC = () => {
     pt.lon,
   ]);
 
-  // Handle vibration pothole detections
+  // Handle vibration pothole detections (Survey Mode only)
   const handleVibrationPothole = useCallback(
     (classification: any) => {
+      if (appSectionMode !== 'survey') return;
       // Suppress alerts if stationary (< 10 km/h) or desk handling
       if (gps.speedKmh < 10) return;
 
@@ -242,7 +273,7 @@ export const App: React.FC = () => {
         });
       }
     },
-    [gps.lat, gps.lon, gps.speedKmh, gps.heading, settings, trip]
+    [gps.lat, gps.lon, gps.speedKmh, gps.heading, settings, trip, appSectionMode]
   );
 
   // Vibration telematics hook
@@ -261,10 +292,22 @@ export const App: React.FC = () => {
       setIsOnboardingOpen(true);
     }
 
-    // Only load cached hazards, don't pollute real location with Bengaluru dummy points
-    localStorageService.getCachedHazards().then((list) => {
-      if (list && list.length > 0) {
-        setCachedHazards(list);
+    // Load real cached hazards + real cloud-synced surveyed hazards for Normal Mode ahead-warnings
+    Promise.all([
+      localStorageService.getCachedHazards(),
+      DriverCloudSyncService.fetchCloudHazards(),
+    ]).then(([localList, cloudList]) => {
+      const mergedMap = new Map<string, Hazard>();
+      (localList || []).forEach((h) => mergedMap.set(h.id, h));
+      (cloudList || []).forEach((h) => {
+        if (Number.isFinite(h.lat) && Number.isFinite(h.lon) && !mergedMap.has(h.id)) {
+          mergedMap.set(h.id, h as Hazard);
+        }
+      });
+      const merged = Array.from(mergedMap.values());
+      if (merged.length > 0) {
+        setCachedHazards(merged);
+        localStorageService.cacheHazards(merged).catch(() => {});
       }
     });
   }, []);
@@ -318,6 +361,7 @@ export const App: React.FC = () => {
           severity: assessment.imminentHazard.severity,
           confidence: assessment.imminentHazard.confidence,
           detectedAt: Date.now(),
+          subtitle: appSectionMode === 'normal' ? 'Please slow down your vehicle speed' : undefined,
         };
 
         setActiveAlert(alertObj);
@@ -327,7 +371,10 @@ export const App: React.FC = () => {
             assessment.imminentHazard.class,
             dist,
             assessment.imminentHazard.severity,
-            alertObj.id
+            alertObj.id,
+            assessment.imminentHazard.estimatedDepthCm,
+            undefined,
+            'normal'
           );
         }
       }
@@ -336,11 +383,11 @@ export const App: React.FC = () => {
     }
   }, [gps.lat, gps.lon, gps.speedKmh, gps.heading, gps.isLocked, trip.isRecording, cachedHazards, settings.riskFactorFilter]);
 
-  // Handle Detections from Video Canvas with GPS Photo Stamping for Cloud Retraining
+  // Handle Detections from Video Canvas with GPS Photo Stamping for Cloud Retraining (Survey Mode only)
   const handleDetections = useCallback(
     (detections: Detection[], stats: DetectorStats, snapshotUrl?: string) => {
       setDetectorStats(stats);
-      if (!isCameraOn || detections.length === 0) return;
+      if (appSectionMode !== 'survey' || !isCameraOn || detections.length === 0) return;
 
       // Find closest urgent detection
       const urgent = detections[0];
@@ -445,7 +492,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [gps.alertDistanceMeters, gps.lat, gps.lon, gps.heading, gps.speedKmh, settings, trip, isCameraOn, vehicleType]
+    [gps.alertDistanceMeters, gps.lat, gps.lon, gps.heading, gps.speedKmh, settings, trip, isCameraOn, vehicleType, appSectionMode]
   );
 
   // Auto-dismiss alert after 4 seconds
@@ -478,6 +525,22 @@ export const App: React.FC = () => {
     const nextMuted = !isMuted;
     setIsMuted(nextMuted);
     audioAlertService.setMuted(nextMuted);
+  };
+
+  // Switch between Survey Mode (Camera + G-Force + Cloud Geotag) and Normal Mode (Clean Google Maps)
+  const handleChangeAppSectionMode = (mode: 'survey' | 'normal') => {
+    setAppSectionMode(mode);
+    if (mode === 'normal') {
+      setIsCornerMapExpanded(true);
+      setIsCameraOn(false);
+      setDetectionMode('vibration');
+      if (!trip.isRecording) {
+        vibration.stopListening();
+      }
+    } else {
+      setIsCameraOn(true);
+      setDetectionMode('camera');
+    }
   };
 
   // Toggle Camera State
@@ -566,8 +629,8 @@ export const App: React.FC = () => {
         }}
       />
 
-      {/* 4. Camera Detection Canvas (Moveable, Draggable & Dockable PiP over Google Maps) */}
-      {isCornerMapExpanded && isCameraPipMinimized ? (
+      {/* 4. Camera Detection Canvas (Moveable, Draggable & Dockable PiP over Google Maps - Survey Mode Only) */}
+      {appSectionMode === 'survey' && isCornerMapExpanded && isCameraPipMinimized ? (
         /* Floating Compact Pill Badge when Minimized */
         <div
           onClick={() => setIsCameraPipMinimized(false)}
@@ -578,7 +641,7 @@ export const App: React.FC = () => {
           <span>AI VISION (ON)</span>
           <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
         </div>
-      ) : (
+      ) : appSectionMode === 'survey' ? (
         <div
           style={
             isCornerMapExpanded && customPipCoord
@@ -683,7 +746,7 @@ export const App: React.FC = () => {
             </>
           )}
         </div>
-      )}
+      ) : null}
 
       {/* Alternative Viewport: Vibration HUD if camera is turned off */}
       {!isCameraOn && !isCornerMapExpanded && (
@@ -723,6 +786,8 @@ export const App: React.FC = () => {
         }
         riskFactorFilter={settings.riskFactorFilter}
         onCycleRiskFilter={handleCycleRiskFactorFilter}
+        appSectionMode={appSectionMode}
+        onChangeAppSectionMode={handleChangeAppSectionMode}
       />
 
       {/* 5. Unified Bottom Trip Controls & Integrated G-Force Seismograph (Zero Overlaps) */}
