@@ -239,7 +239,8 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
   const roadCalloutMarkerRef = useRef<maplibregl.Marker | null>(null);
   const hazardMarkersRef = useRef<maplibregl.Marker[]>([]);
   const routeCoordsRef = useRef<[number, number][]>([]);
-  const lastDestIdRef = useRef<string | null>(null);
+  const lastDestIdRef = useRef<string | null>('mit_mysore');
+  const hasCenteredOnLiveGpsRef = useRef<boolean>(false);
 
   // Surveyed Roads layer toggle
   const [showSurveyedLayer, setShowSurveyedLayer] = useState(true);
@@ -470,7 +471,8 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
     const map = new maplibregl.Map({
       container: mapContainerRef.current,
       center: [validLon, validLat],
-      zoom: 16.5,
+      zoom: 17,
+      minZoom: 4,
       pitch: 0,
       bearing: 0,
       attributionControl: false,
@@ -863,8 +865,15 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
       vehicleElRef.current.innerHTML = getVehicleHtml(vehicleType, activeHeading);
     }
 
-    // Follow vehicle during navigation ONLY if not manually panned
-    if (!isUserPanned) {
+    // Snap to real live GPS location as soon as hardware GPS locks, and follow vehicle when navigating
+    if (!hasCenteredOnLiveGpsRef.current && currentLat && currentLon && Math.abs(currentLat - 12.3667) > 0.0005) {
+      hasCenteredOnLiveGpsRef.current = true;
+      mapInstanceRef.current.easeTo({
+        center: [vLon, vLat],
+        zoom: 17.5,
+        duration: 450,
+      });
+    } else if (!isUserPanned) {
       if (isNavigating || !isExpanded) {
         mapInstanceRef.current.panTo([vLon, vLat], { duration: 250 });
       }

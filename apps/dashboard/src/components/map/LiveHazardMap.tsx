@@ -98,40 +98,9 @@ export const LiveHazardMap: React.FC = () => {
 
     if (!showSurveyedRoads) return;
 
-    SURVEYED_ROADS_DATA.forEach((road) => {
-      const isCritical = road.condition === 'Critical Potholes';
-      const casing = L.polyline(road.coordinates, {
-        color: isCritical ? '#7F1D1D' : '#064E3B',
-        weight: 8,
-        opacity: 0.75,
-        lineCap: 'round',
-        lineJoin: 'round',
-      });
-
-      const line = L.polyline(road.coordinates, {
-        color: isCritical ? '#F59E0B' : '#10B981',
-        weight: 5,
-        opacity: 0.95,
-        lineCap: 'round',
-        lineJoin: 'round',
-      });
-
-      const tooltipContent = `
-        <div style="font-family: system-ui; padding: 4px; font-size: 11px;">
-          <b style="color: #059669;">🟢 Surveyed Road</b>: ${road.name} (${road.distanceKm} km)<br/>
-          <span style="color: #64748B;">Potholes: ${road.defectCount} | Ward: ${road.wardName}</span>
-        </div>
-      `;
-
-      line.bindTooltip(tooltipContent, { sticky: true });
-      casing.bindTooltip(tooltipContent, { sticky: true });
-
-      surveyedRoadsLayerRef.current?.addLayer(casing);
-      surveyedRoadsLayerRef.current?.addLayer(line);
-    });
-
-    // Render ONLY genuine recorded driver survey trip corridors (no random pothole-to-pothole lines)
+    // Render ONLY genuine recorded driver survey trip corridors (no mock roads or random pothole-to-pothole lines)
     if (trainingImages && trainingImages.length > 0) {
+      const allBoundsPts: [number, number][] = [];
       const surveyTrips = trainingImages.filter((r) => r.hazardId.startsWith('survey_trip_'));
       surveyTrips.forEach((tripRec) => {
         const box = tripRec.boundingBox as any;
@@ -146,6 +115,7 @@ export const LiveHazardMap: React.FC = () => {
           : [];
 
         if (pathPts.length > 1) {
+          allBoundsPts.push(...pathPts);
           const fleetCasing = L.polyline(pathPts, {
             color: '#064E3B',
             weight: 8,
@@ -173,6 +143,14 @@ export const LiveHazardMap: React.FC = () => {
           surveyedRoadsLayerRef.current?.addLayer(fleetLine);
         }
       });
+
+      if (allBoundsPts.length > 1 && mapInstanceRef.current) {
+        try {
+          mapInstanceRef.current.fitBounds(L.latLngBounds(allBoundsPts), { padding: [40, 40], maxZoom: 16 });
+        } catch {
+          // Ignore invalid bounds
+        }
+      }
     }
   }, [showSurveyedRoads, trainingImages]);
 

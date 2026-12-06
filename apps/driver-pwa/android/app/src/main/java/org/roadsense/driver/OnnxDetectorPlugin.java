@@ -186,7 +186,7 @@ public class OnnxDetectorPlugin extends Plugin {
         final double scale = call.getDouble("scale", 1.0);
         final int padX = call.getInt("padX", 0);
         final int padY = call.getInt("padY", 0);
-        final double confThreshold = call.getDouble("confThreshold", 0.35);
+        final double confThreshold = Math.max(0.62, call.getDouble("confThreshold", 0.62));
 
         if (imageBase64 == null || imageBase64.isEmpty()) {
             call.reject("Empty image payload");
@@ -315,7 +315,17 @@ public class OnnxDetectorPlugin extends Plugin {
                 float origBoxW = (float) Math.min(origW - origX, w / safeScale);
                 float origBoxH = (float) Math.min(origH - origY, h / safeScale);
 
-                if (origBoxW > 5f && origBoxH > 5f) {
+                float bottomY = Math.min(1.0f, (origY + origBoxH) / Math.max(1f, (float) origH));
+                float areaRatio = (origBoxW * origBoxH) / Math.max(1f, (float) (origW * origH));
+                // Reject impossible pothole geometries:
+                // 1) tiny noise <= 12px
+                // 2) huge indoor objects > 45% of screen (desks, walls, close bottles)
+                // 3) tall vertical objects (bottles/people: height > 1.45 * width)
+                // 4) detections in upper sky/horizon zone (bottomY < 0.35)
+                if (origBoxW > 12f && origBoxH > 12f
+                        && areaRatio <= 0.45f
+                        && origBoxH <= origBoxW * 1.45f
+                        && bottomY >= 0.35f) {
                     Candidate cand = new Candidate();
                     cand.x = origX;
                     cand.y = origY;
@@ -323,8 +333,8 @@ public class OnnxDetectorPlugin extends Plugin {
                     cand.h = origBoxH;
                     cand.conf = maxScore;
                     cand.classIdx = bestClass;
-                    cand.bottomY = Math.min(1.0f, (origY + origBoxH) / Math.max(1f, (float) origH));
-                    cand.areaRatio = (origBoxW * origBoxH) / Math.max(1f, (float) (origW * origH));
+                    cand.bottomY = bottomY;
+                    cand.areaRatio = areaRatio;
                     candidates.add(cand);
                 }
             }

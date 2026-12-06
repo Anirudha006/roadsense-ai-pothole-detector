@@ -79,39 +79,39 @@ interface HazardContextType {
 
 const HazardContext = createContext<HazardContextType | undefined>(undefined);
 
-const STORAGE_HAZARDS_KEY = 'roadsense_admin_hazards_v2';
-const STORAGE_TICKETS_KEY = 'roadsense_admin_tickets_v2';
-const STORAGE_TRAINING_KEY = 'roadsense_admin_training_v2';
+const STORAGE_HAZARDS_KEY = 'roadsense_admin_hazards_v3';
+const STORAGE_TICKETS_KEY = 'roadsense_admin_tickets_v3';
+const STORAGE_TRAINING_KEY = 'roadsense_admin_training_v3';
 
 export const HazardProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [hazards, setHazards] = useState<Hazard[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_HAZARDS_KEY);
-      return saved ? JSON.parse(saved) : INITIAL_HAZARDS;
+      return saved ? JSON.parse(saved) : [];
     } catch {
-      return INITIAL_HAZARDS;
+      return [];
     }
   });
 
   const [tickets, setTickets] = useState<Ticket[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_TICKETS_KEY);
-      return saved ? JSON.parse(saved) : INITIAL_TICKETS;
+      return saved ? JSON.parse(saved) : [];
     } catch {
-      return INITIAL_TICKETS;
+      return [];
     }
   });
 
   const [trainingImages, setTrainingImages] = useState<TrainingImageRecord[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_TRAINING_KEY);
-      return saved ? JSON.parse(saved) : INITIAL_TRAINING_RECORDS;
+      return saved ? JSON.parse(saved) : [];
     } catch {
-      return INITIAL_TRAINING_RECORDS;
+      return [];
     }
   });
 
-  const [logs, setLogs] = useState<ActivityLog[]>(INITIAL_LOGS);
+  const [logs, setLogs] = useState<ActivityLog[]>([]);
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [selectedHazard, setSelectedHazard] = useState<Hazard | null>(null);
   const [userRole, setUserRole] = useState<UserRole>('admin');
@@ -167,6 +167,9 @@ export const HazardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           let changed = false;
 
           for (const cr of cloudRecords) {
+            if (typeof cr.hazard_id === 'string' && cr.hazard_id.startsWith('haz-mys-')) {
+              continue; // Skip old seeded mock records
+            }
             const existing = byHazardId.get(cr.hazard_id);
             const isSurveyTrip = typeof cr.hazard_id === 'string' && cr.hazard_id.startsWith('survey_trip_');
 

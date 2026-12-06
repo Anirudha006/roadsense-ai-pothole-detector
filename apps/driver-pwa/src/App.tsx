@@ -406,13 +406,12 @@ export const App: React.FC = () => {
       // Depth thresholding: Two-wheelers alert at >2.5cm, cars at >4.5cm
       const depthThreshold = vehicleType === 'two_wheeler' ? 2.5 : 4.5;
 
-      // Suppress noisy audible alarms when stationary (< 8 km/h) or low confidence (< 0.60)
-      // This ensures 100% real road ground truth and eliminates indoor false alarms!
-      const isAudibleEligible = (gps.speedKmh >= 8 || trip.isRecording) && urgent.confidence >= 0.60;
+      // Only alert/record on genuine road hazards with high confidence (>= 0.62)
+      // Suppress indoor/stationary false positives unless actively recording a trip with >= 0.68 confidence
+      const isAudibleEligible = (gps.speedKmh >= 5 || (trip.isRecording && urgent.confidence >= 0.68)) && urgent.confidence >= 0.62;
 
-      // Filter out low-confidence indoor noise; only alert on genuine road hazards
-      if (urgent.confidence < 0.55 && estimatedDepthCm < depthThreshold) {
-        return; // Negligible, suppress warning
+      if (urgent.confidence < 0.62) {
+        return; // Suppress low-confidence indoor/bottle/shadow false positives
       }
 
       // Respect Risk Factor Alert Filter (High Only vs Med+High vs All)
@@ -643,7 +642,7 @@ export const App: React.FC = () => {
           title="Tap to Expand Camera Box"
         >
           <Camera className="w-3.5 h-3.5" />
-          <span>AI VISION (ON)</span>
+          <span>AI VISION + {vibration.currentG.toFixed(2)}G</span>
           <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
         </div>
       ) : appSectionMode === 'survey' ? (
@@ -696,7 +695,7 @@ export const App: React.FC = () => {
               >
                 <span className="text-[8px] font-black text-emerald-400 flex items-center gap-1">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  AI VISION
+                  AI + {vibration.currentG.toFixed(2)}G
                 </span>
 
                 <div className="flex items-center gap-1">
