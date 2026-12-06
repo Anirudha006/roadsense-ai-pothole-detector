@@ -29,6 +29,9 @@ export const LiveHazardMap: React.FC = () => {
   const [showWardPolygons, setShowWardPolygons] = useState(false);
   const [showSurveyedRoads, setShowSurveyedRoads] = useState(true);
   const [activeSeverityPill, setActiveSeverityPill] = useState<SeverityLevel | 'all'>('all');
+  const snappedRoadsCacheRef = useRef<Map<string, [number, number][]>>(new Map());
+  const [snappedVersion, setSnappedVersion] = useState(0);
+  const hasFittedTripsRef = useRef(false);
 
   // Mysuru City Default Center: 12.3051, 76.6551
   const MYSURU_CENTER: [number, number] = [12.3150, 76.6350];
@@ -91,6 +94,87 @@ export const LiveHazardMap: React.FC = () => {
     });
   }, [wards, showWardPolygons]);
 
+  // Road-snap genuine GPS breadcrumbs onto real OpenStreetMap road geometry via OSRM
+  useEffect(() => {
+    if (!trainingImages || trainingImages.length === 0) return;
+    let cancelled = false;
+
+    const snapTripToRoad = async (cacheKey: string, rawPts: [number, number][]) => {
+      if (snappedRoadsCacheRef.current.has(cacheKey)) return;
+
+      // Subsample to <= 60 waypoints for OSRM URL limits
+      const step = Math.max(1, Math.floor(rawPts.length / 60));
+      const sampled = rawPts.filter((_, i) => i === 0 || i === rawPts.length - 1 || i % step === 0);
+      if (sampled.length < 2) return;
+
+      const coordStr = sampled.map(([lat, lon]) => `${lon},${lat}`).join(';');
+      const radiusStr = sampled.map(() => '25').join(';');
+
+      try {
+        // 1. Try OSRM Map Matching first (best for dense driving traces)
+        const matchRes = await fetch(
+          `https://router.project-osrm.org/match/v1/driving/${coordStr}?overview=full&geometries=geojson&gaps=ignore&tidy=true&radiuses=${radiusStr}`
+        );
+        if (matchRes.ok) {
+          const matchData = await matchRes.json();
+          if (matchData.code === 'Ok' && Array.isArray(matchData.matchings) && matchData.matchings.length > 0) {
+            const stitched: [number, number][] = [];
+            matchData.matchings.forEach((m: any) => {
+              if (Array.isArray(m?.geometry?.coordinates)) {
+                m.geometry.coordinates.forEach(([ln, lt]: [number, number]) => stitched.push([lt, ln]));
+              }
+            });
+            if (stitched.length > 1 && !cancelled) {
+              snappedRoadsCacheRef.current.set(cacheKey, stitched);
+              setSnappedVersion((v) => v + 1);
+              return;
+            }
+          }
+        }
+
+        // 2. Fallback to OSRM Driving Route (snaps sparse points cleanly onto real road curves)
+        const routeRes = await fetch(
+          `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson`
+        );
+        if (routeRes.ok) {
+          const routeData = await routeRes.json();
+          const coords = routeData?.routes?.[0]?.geometry?.coordinates;
+          if (Array.isArray(coords) && coords.length > 1 && !cancelled) {
+            const snapped: [number, number][] = coords.map(([ln, lt]: [number, number]) => [lt, ln]);
+            snappedRoadsCacheRef.current.set(cacheKey, snapped);
+            setSnappedVersion((v) => v + 1);
+            return;
+          }
+        }
+      } catch {
+        // Keep raw breadcrumbs if offline
+      }
+      snappedRoadsCacheRef.current.set(cacheKey, rawPts);
+    };
+
+    const surveyTrips = trainingImages.filter((r) => r.hazardId.startsWith('survey_trip_'));
+    surveyTrips.forEach((tripRec) => {
+      const box = tripRec.boundingBox as any;
+      const pathPts: [number, number][] = Array.isArray(box?.path)
+        ? box.path.filter(
+            (pt: any) =>
+              Array.isArray(pt) &&
+              pt.length >= 2 &&
+              Number.isFinite(Number(pt[0])) &&
+              Number.isFinite(Number(pt[1]))
+          )
+        : [];
+      if (pathPts.length > 1) {
+        const key = `${tripRec.hazardId}_${pathPts.length}`;
+        snapTripToRoad(key, pathPts);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [trainingImages]);
+
   // Render Surveyed Road Corridors on Municipal GIS Map (Unsurveyed roads remain blank)
   useEffect(() => {
     if (!mapInstanceRef.current || !surveyedRoadsLayerRef.current) return;
@@ -98,13 +182,13 @@ export const LiveHazardMap: React.FC = () => {
 
     if (!showSurveyedRoads) return;
 
-    // Render ONLY genuine recorded driver survey trip corridors (no mock roads or random pothole-to-pothole lines)
+    // Render ONLY genuine recorded driver survey trip corridors (snapped to real roads)
     if (trainingImages && trainingImages.length > 0) {
       const allBoundsPts: [number, number][] = [];
       const surveyTrips = trainingImages.filter((r) => r.hazardId.startsWith('survey_trip_'));
       surveyTrips.forEach((tripRec) => {
         const box = tripRec.boundingBox as any;
-        const pathPts: [number, number][] = Array.isArray(box?.path)
+        const rawPts: [number, number][] = Array.isArray(box?.path)
           ? box.path.filter(
               (pt: any) =>
                 Array.isArray(pt) &&
@@ -114,19 +198,21 @@ export const LiveHazardMap: React.FC = () => {
             )
           : [];
 
-        if (pathPts.length > 1) {
+        if (rawPts.length > 1) {
+          const cacheKey = `${tripRec.hazardId}_${rawPts.length}`;
+          const pathPts = snappedRoadsCacheRef.current.get(cacheKey) || rawPts;
           allBoundsPts.push(...pathPts);
           const fleetCasing = L.polyline(pathPts, {
-            color: '#064E3B',
-            weight: 8,
-            opacity: 0.85,
+            color: '#065F46',
+            weight: 7,
+            opacity: 0.9,
             lineCap: 'round',
             lineJoin: 'round',
           });
           const fleetLine = L.polyline(pathPts, {
-            color: '#10B981',
-            weight: 5,
-            opacity: 0.98,
+            color: '#16A34A',
+            weight: 4.5,
+            opacity: 1,
             lineCap: 'round',
             lineJoin: 'round',
           });
@@ -134,8 +220,8 @@ export const LiveHazardMap: React.FC = () => {
           const dateLabel = tripRec.timestamp ? new Date(tripRec.timestamp).toLocaleDateString() : 'Today';
           const tooltip = `
             <div style="font-family: system-ui; padding: 4px; font-size: 11px;">
-              <b style="color: #059669;">🟢 Genuine Surveyed Road Path</b><br/>
-              <span style="color: #64748B;">Distance: ${distLabel} km | Points: ${pathPts.length} | ${dateLabel}</span>
+              <b style="color: #059669;">🟢 Surveyed Road (Road-Snapped)</b><br/>
+              <span style="color: #64748B;">Distance: ${distLabel} km | GPS Points: ${rawPts.length} | ${dateLabel}</span>
             </div>
           `;
           fleetLine.bindTooltip(tooltip, { sticky: true });
@@ -144,7 +230,8 @@ export const LiveHazardMap: React.FC = () => {
         }
       });
 
-      if (allBoundsPts.length > 1 && mapInstanceRef.current) {
+      if (allBoundsPts.length > 1 && mapInstanceRef.current && !hasFittedTripsRef.current) {
+        hasFittedTripsRef.current = true;
         try {
           mapInstanceRef.current.fitBounds(L.latLngBounds(allBoundsPts), { padding: [40, 40], maxZoom: 16 });
         } catch {
@@ -152,7 +239,7 @@ export const LiveHazardMap: React.FC = () => {
         }
       }
     }
-  }, [showSurveyedRoads, trainingImages]);
+  }, [showSurveyedRoads, trainingImages, snappedVersion]);
 
   // Render Hazard Markers
   useEffect(() => {

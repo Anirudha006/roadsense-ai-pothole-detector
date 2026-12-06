@@ -241,6 +241,8 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
   const routeCoordsRef = useRef<[number, number][]>([]);
   const lastDestIdRef = useRef<string | null>('mit_mysore');
   const hasCenteredOnLiveGpsRef = useRef<boolean>(false);
+  const snappedSurveyPathsRef = useRef<Map<string, [number, number][]>>(new Map());
+  const [snappedSurveyTick, setSnappedSurveyTick] = useState(0);
 
   // Surveyed Roads layer toggle
   const [showSurveyedLayer, setShowSurveyedLayer] = useState(true);
@@ -1158,6 +1160,85 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
     });
   }, [hazards]);
 
+  // Road-snap pastSurveyedPaths onto real OpenStreetMap road geometry via OSRM
+  useEffect(() => {
+    if (!pastSurveyedPaths || pastSurveyedPaths.length === 0) return;
+    let cancelled = false;
+
+    const snapPath = async (key: string, cleanCoords: [number, number][]) => {
+      if (snappedSurveyPathsRef.current.has(key)) return;
+      const step = Math.max(1, Math.floor(cleanCoords.length / 60));
+      const sampled = cleanCoords.filter((_, i) => i === 0 || i === cleanCoords.length - 1 || i % step === 0);
+      if (sampled.length < 2) return;
+
+      const coordStr = sampled.map(([lon, lat]) => `${lon},${lat}`).join(';');
+      const radiusStr = sampled.map(() => '25').join(';');
+
+      try {
+        const matchRes = await fetch(
+          `https://router.project-osrm.org/match/v1/driving/${coordStr}?overview=full&geometries=geojson&gaps=ignore&tidy=true&radiuses=${radiusStr}`
+        );
+        if (matchRes.ok) {
+          const matchData = await matchRes.json();
+          if (matchData.code === 'Ok' && Array.isArray(matchData.matchings) && matchData.matchings.length > 0) {
+            const stitched: [number, number][] = [];
+            matchData.matchings.forEach((m: any) => {
+              if (Array.isArray(m?.geometry?.coordinates)) {
+                m.geometry.coordinates.forEach(([ln, lt]: [number, number]) => stitched.push([ln, lt]));
+              }
+            });
+            if (stitched.length > 1 && !cancelled) {
+              snappedSurveyPathsRef.current.set(key, stitched);
+              setSnappedSurveyTick((t) => t + 1);
+              return;
+            }
+          }
+        }
+
+        const routeRes = await fetch(
+          `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson`
+        );
+        if (routeRes.ok) {
+          const routeData = await routeRes.json();
+          const coords = routeData?.routes?.[0]?.geometry?.coordinates;
+          if (Array.isArray(coords) && coords.length > 1 && !cancelled) {
+            snappedSurveyPathsRef.current.set(key, coords as [number, number][]);
+            setSnappedSurveyTick((t) => t + 1);
+            return;
+          }
+        }
+      } catch {
+        // Fallback to raw breadcrumbs if offline
+      }
+      snappedSurveyPathsRef.current.set(key, cleanCoords);
+    };
+
+    pastSurveyedPaths.forEach((path, idx) => {
+      if (!path || path.length < 2) return;
+      const cleanCoords: [number, number][] = path
+        .map((pt: any) => {
+          if (Array.isArray(pt)) {
+            const lat = Number(pt[0]);
+            const lon = Number(pt[1]);
+            return Number.isFinite(lat) && Number.isFinite(lon) ? ([lon, lat] as [number, number]) : null;
+          }
+          const lat = Number(pt?.lat ?? pt?.latitude);
+          const lon = Number(pt?.lon ?? pt?.longitude);
+          return Number.isFinite(lat) && Number.isFinite(lon) ? ([lon, lat] as [number, number]) : null;
+        })
+        .filter((pt): pt is [number, number] => pt !== null);
+
+      if (cleanCoords.length >= 2) {
+        const key = `${idx}_${cleanCoords.length}_${cleanCoords[0][0].toFixed(4)}_${cleanCoords[0][1].toFixed(4)}`;
+        snapPath(key, cleanCoords);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pastSurveyedPaths]);
+
   // Sync Real Surveyed Roads Network (Color-coded green; unsurveyed roads remain 100% blank)
   useEffect(() => {
     const map = mapInstanceRef.current;
@@ -1187,16 +1268,18 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
         .filter((pt): pt is [number, number] => pt !== null);
 
       if (cleanCoords.length >= 2) {
+        const key = `${idx}_${cleanCoords.length}_${cleanCoords[0][0].toFixed(4)}_${cleanCoords[0][1].toFixed(4)}`;
+        const snapped = snappedSurveyPathsRef.current.get(key) || cleanCoords;
         features.push({
           type: 'Feature',
           properties: { idx },
-          geometry: { type: 'LineString', coordinates: cleanCoords },
+          geometry: { type: 'LineString', coordinates: snapped },
         });
       }
     });
 
     src.setData({ type: 'FeatureCollection', features });
-  }, [showSurveyedLayer, pastSurveyedPaths]);
+  }, [showSurveyedLayer, pastSurveyedPaths, snappedSurveyTick]);
 
   // Sync Live Trip Breadcrumbs (Dynamic road surveying - paints road in green as you drive)
   useEffect(() => {
