@@ -26,7 +26,7 @@ export const LiveHazardMap: React.FC = () => {
   const surveyedRoadsLayerRef = useRef<L.LayerGroup | null>(null);
 
   const [showHeatmap, setShowHeatmap] = useState(false);
-  const [showWardPolygons, setShowWardPolygons] = useState(true);
+  const [showWardPolygons, setShowWardPolygons] = useState(false);
   const [showSurveyedRoads, setShowSurveyedRoads] = useState(true);
   const [activeSeverityPill, setActiveSeverityPill] = useState<SeverityLevel | 'all'>('all');
 

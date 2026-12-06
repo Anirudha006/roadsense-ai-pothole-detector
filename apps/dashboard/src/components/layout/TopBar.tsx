@@ -82,16 +82,6 @@ export const TopBar: React.FC = () => {
           </select>
         </div>
 
-        {/* Live Simulation Button */}
-        <button
-          onClick={simulateLiveDetection}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-teal-50 to-emerald-50 border border-teal-200 text-[#0D9488] font-semibold text-xs hover:shadow-sm active:scale-95 transition-all"
-          title="Simulate a vehicle dashcam spotting a new pothole with live GPS tagging"
-        >
-          <Sparkles className="w-3.5 h-3.5 text-amber-500 animate-spin" />
-          <span>Simulate Detection</span>
-        </button>
-
         {/* CSV Export Button */}
         {(activeTab === 'kanban' || activeTab === 'overview' || activeTab === 'area-distribution') && (
           <button

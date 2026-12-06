@@ -186,7 +186,7 @@ public class OnnxDetectorPlugin extends Plugin {
         final double scale = call.getDouble("scale", 1.0);
         final int padX = call.getInt("padX", 0);
         final int padY = call.getInt("padY", 0);
-        final double confThreshold = Math.max(0.62, call.getDouble("confThreshold", 0.62));
+        final double confThreshold = Math.max(0.70, call.getDouble("confThreshold", 0.70));
 
         if (imageBase64 == null || imageBase64.isEmpty()) {
             call.reject("Empty image payload");

@@ -385,6 +385,7 @@ export const App: React.FC = () => {
 
   // Handle Detections from Video Canvas with GPS Photo Stamping for Cloud Retraining (Survey Mode only)
   const lastStatsUpdateRef = useRef<number>(0);
+  const consecutiveDetectionsRef = useRef<{ count: number; lastTime: number }>({ count: 0, lastTime: 0 });
   const handleDetections = useCallback(
     (detections: Detection[], stats: DetectorStats, snapshotUrl?: string) => {
       const now = Date.now();
@@ -392,7 +393,23 @@ export const App: React.FC = () => {
         lastStatsUpdateRef.current = now;
         setDetectorStats(stats);
       }
-      if (appSectionMode !== 'survey' || !isCameraOn || detections.length === 0) return;
+      if (appSectionMode !== 'survey' || !isCameraOn) return;
+      if (detections.length === 0) {
+        consecutiveDetectionsRef.current.count = 0;
+        return;
+      }
+
+      // Multi-frame temporal confirmation: require 2 consecutive frames within 700ms
+      // to eliminate single-frame look-alike/shadow/bottle flickers
+      if (now - consecutiveDetectionsRef.current.lastTime <= 700) {
+        consecutiveDetectionsRef.current.count += 1;
+      } else {
+        consecutiveDetectionsRef.current.count = 1;
+      }
+      consecutiveDetectionsRef.current.lastTime = now;
+      if (consecutiveDetectionsRef.current.count < 2) {
+        return;
+      }
 
       // Find closest urgent detection
       const urgent = detections[0];
