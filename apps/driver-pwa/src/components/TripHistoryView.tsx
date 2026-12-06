@@ -72,9 +72,15 @@ export const TripHistoryView: React.FC<TripHistoryViewProps> = ({ onClose }) => 
                     <Calendar className="w-3.5 h-3.5 text-[#14B8A6]" />
                     <span>{formatDate(t.startTime)}</span>
                   </div>
-                  <span className="text-[10px] font-bold bg-[#ECFDF5] text-[#059669] px-2 py-0.5 rounded-full flex items-center gap-1">
+                  <span
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1 ${
+                      t.syncStatus === 'synced'
+                        ? 'bg-[#ECFDF5] text-[#059669]'
+                        : 'bg-amber-50 text-amber-700'
+                    }`}
+                  >
                     <CheckCircle2 className="w-3 h-3" />
-                    <span>Synced</span>
+                    <span>{t.syncStatus === 'synced' ? 'Cloud Synced' : 'Local Only'}</span>
                   </span>
                 </div>
 
@@ -82,7 +88,9 @@ export const TripHistoryView: React.FC<TripHistoryViewProps> = ({ onClose }) => 
                   <div>
                     <span className="text-[10px] text-slate-400 block font-semibold">Distance</span>
                     <span className="font-bold text-slate-800">
-                      {(t.totalDistanceMeters / 1000).toFixed(1)} km
+                      {Number.isFinite(t.totalDistanceMeters)
+                        ? `${(t.totalDistanceMeters / 1000).toFixed(1)} km`
+                        : '0.0 km'}
                     </span>
                   </div>
                   <div>

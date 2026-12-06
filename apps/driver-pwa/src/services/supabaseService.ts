@@ -75,6 +75,7 @@ export class DriverCloudSyncService {
     if (!path || path.length < 2) return false;
     try {
       const normalizedId = tripId.startsWith('survey_trip_') ? tripId : `survey_trip_${tripId}`;
+      const safeDistKm = Number.isFinite(distanceKm) && distanceKm >= 0 ? Number(distanceKm.toFixed(2)) : 0;
       const lastPt = path[path.length - 1];
       const pointWkt = `POINT(${lastPt[1]} ${lastPt[0]})`;
       const payload = {
@@ -90,10 +91,10 @@ export class DriverCloudSyncService {
         severity: 'low',
         bbox: {
           type: 'survey_path',
-          distanceKm: Number(distanceKm.toFixed(2)),
+          distanceKm: safeDistKm,
           path,
         },
-        yolo_label: `survey_route ${distanceKm.toFixed(2)}km`,
+        yolo_label: `survey_route ${safeDistKm.toFixed(2)}km`,
       };
 
       // 1. Try PATCH existing trip row first

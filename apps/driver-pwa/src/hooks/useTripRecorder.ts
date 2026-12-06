@@ -52,14 +52,15 @@ export function useTripRecorder() {
         pt.lat,
         pt.lon
       );
-      // Ignore tiny GPS jitter < 5m so the surveyed green line stays clean on the road
-      if (addedDist < 5) return;
+      // Ignore invalid NaN distances or tiny GPS jitter < 5m so the surveyed green line stays clean on the road
+      if (!Number.isFinite(addedDist) || addedDist < 5) return;
     }
     lastPointRef.current = pt;
 
+    const baseMeters = Number.isFinite(prev.totalDistanceMeters) ? prev.totalDistanceMeters : 0;
     const updatedTrip: Trip = {
       ...prev,
-      totalDistanceMeters: Math.round(prev.totalDistanceMeters + addedDist),
+      totalDistanceMeters: Math.round(baseMeters + addedDist),
       path: [...prev.path, pt],
     };
 

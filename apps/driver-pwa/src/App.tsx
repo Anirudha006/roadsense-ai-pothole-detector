@@ -159,7 +159,10 @@ export const App: React.FC = () => {
               .filter((c): c is [number, number] => c !== null);
           })
           .filter((p) => p.length > 1);
-        // Auto-sync any locally recorded trips (e.g. from earlier drives) to Supabase so Admin Portal shows them
+        const cloudRoutes = await DriverCloudSyncService.fetchSurveyedRoutes();
+        const cloudRouteIds = new Set(cloudRoutes.map((r) => r.id));
+
+        // Force-sync any locally recorded trips (including Nov 30 25-min trip with NaN distance) to Supabase
         for (const t of trips) {
           const pts = (t.path || (t as any).breadcrumbs || []) as any[];
           const coords = pts
@@ -174,19 +177,62 @@ export const App: React.FC = () => {
               return Number.isFinite(lat) && Number.isFinite(lon) ? ([lat, lon] as [number, number]) : null;
             })
             .filter((c): c is [number, number] => c !== null);
-          if (coords.length > 1 && t.syncStatus !== 'synced') {
-            const ok = await DriverCloudSyncService.syncSurveyedRoute(
-              t.id,
-              coords,
-              (t.totalDistanceMeters || 0) / 1000
-            );
-            if (ok) {
-              await localStorageService.saveTrip({ ...t, syncStatus: 'synced' }).catch(() => {});
+
+          if (coords.length > 1) {
+            // Recompute distance from path if totalDistanceMeters is NaN or missing
+            let meters = Number.isFinite(t.totalDistanceMeters) && t.totalDistanceMeters > 0 ? t.totalDistanceMeters : 0;
+            if (meters === 0) {
+              for (let i = 1; i < coords.length; i++) {
+                const R = 6371000;
+                const dLat = ((coords[i][0] - coords[i - 1][0]) * Math.PI) / 180;
+                const dLon = ((coords[i][1] - coords[i - 1][1]) * Math.PI) / 180;
+                const a =
+                  Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+                  Math.cos((coords[i - 1][0] * Math.PI) / 180) *
+                    Math.cos((coords[i][0] * Math.PI) / 180) *
+                    Math.sin(dLon / 2) *
+                    Math.sin(dLon / 2);
+                const d = 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+                if (Number.isFinite(d)) meters += d;
+              }
+              meters = Math.round(meters);
+            }
+
+            const normalizedId = t.id.startsWith('survey_trip_') ? t.id : `survey_trip_${t.id}`;
+            if (!cloudRouteIds.has(normalizedId)) {
+              const ok = await DriverCloudSyncService.syncSurveyedRoute(t.id, coords, meters / 1000);
+              if (ok) {
+                await localStorageService
+                  .saveTrip({ ...t, totalDistanceMeters: meters, syncStatus: 'synced' })
+                  .catch(() => {});
+                cloudRoutes.push({ id: normalizedId, distanceKm: meters / 1000, path: coords });
+              }
+            } else if (!Number.isFinite(t.totalDistanceMeters)) {
+              await localStorageService.saveTrip({ ...t, totalDistanceMeters: meters }).catch(() => {});
             }
           }
         }
 
-        const cloudRoutes = await DriverCloudSyncService.fetchSurveyedRoutes();
+        // Flush any queued offline hazards (e.g. from Nov 30 drive) to Supabase
+        const queuedHazards = await localStorageService.getQueuedHazards().catch(() => []);
+        for (const qh of queuedHazards) {
+          if (Number.isFinite(qh.lat) && Number.isFinite(qh.lon)) {
+            const ok = await DriverCloudSyncService.streamDetectionToCloud({
+              hazardId: qh.id,
+              latitude: qh.lat,
+              longitude: qh.lon,
+              speedKmh: qh.speedKmh,
+              heading: qh.heading,
+              confidence: qh.confidence,
+              severity: qh.severity,
+              imageUrl: qh.imageUrl,
+            });
+            if (ok) {
+              await localStorageService.clearQueuedHazard(qh.id).catch(() => {});
+            }
+          }
+        }
+
         const cloudPaths = cloudRoutes.map((r) => r.path).filter((p) => p.length > 1);
         setPastSurveyedPaths([...paths, ...cloudPaths]);
       } catch (e) {
