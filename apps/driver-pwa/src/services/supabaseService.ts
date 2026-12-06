@@ -1,6 +1,8 @@
 // RoadSense AI (Team Number: 07)
 // Driver PWA Edge -> Supabase Cloud Integration
 
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
+
 const metaEnv = (import.meta as any).env || {};
 const SUPABASE_URL = metaEnv.VITE_SUPABASE_URL || 'https://qgzmzjhuhsusbixuhrjb.supabase.co';
 const SUPABASE_ANON_KEY = metaEnv.VITE_SUPABASE_ANON_KEY || 'sb_publishable_p7VjDkLhxJKghjnCVc8RXQ_Z-n3FAel';
@@ -29,6 +31,41 @@ export class DriverCloudSyncService {
     };
   }
 
+  private static async sendHttp(
+    url: string,
+    method: 'GET' | 'POST' | 'PATCH',
+    headers: Record<string, string>,
+    data?: any
+  ): Promise<{ ok: boolean; status: number; data: any }> {
+    if (Capacitor.isNativePlatform()) {
+      const res = await CapacitorHttp.request({
+        url,
+        method,
+        headers,
+        data,
+      });
+      return {
+        ok: res.status >= 200 && res.status < 300,
+        status: res.status,
+        data: res.data,
+      };
+    }
+
+    const res = await fetch(url, {
+      method,
+      headers,
+      body: data !== undefined ? JSON.stringify(data) : undefined,
+    });
+    let parsed: any = null;
+    try {
+      const txt = await res.text();
+      parsed = txt ? JSON.parse(txt) : null;
+    } catch {
+      parsed = null;
+    }
+    return { ok: res.ok, status: res.status, data: parsed };
+  }
+
   /**
    * Edge telematics stream: push newly detected pothole with GPS to cloud
    */
@@ -50,11 +87,12 @@ export class DriverCloudSyncService {
         yolo_label: hazard.yoloLabel ?? `0 0.5 0.5 0.3 0.3`,
       };
 
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/pothole_training_images`, {
-        method: 'POST',
-        headers: this.getHeaders(),
-        body: JSON.stringify(payload),
-      });
+      const res = await this.sendHttp(
+        `${SUPABASE_URL}/rest/v1/pothole_training_images`,
+        'POST',
+        this.getHeaders(),
+        payload
+      );
 
       return res.ok;
     } catch {
@@ -97,35 +135,38 @@ export class DriverCloudSyncService {
         yolo_label: `survey_route ${safeDistKm.toFixed(2)}km`,
       };
 
-      // 1. Try PATCH existing trip row first
-      const patchRes = await fetch(
+      // 1. Try PATCH existing trip row first via native CapacitorHttp
+      const patchRes = await this.sendHttp(
         `${SUPABASE_URL}/rest/v1/pothole_training_images?hazard_id=eq.${encodeURIComponent(normalizedId)}`,
+        'PATCH',
         {
-          method: 'PATCH',
-          headers: {
-            ...this.getHeaders(),
-            Prefer: 'return=representation',
-          },
-          body: JSON.stringify(payload),
-        }
+          ...this.getHeaders(),
+          Prefer: 'return=representation',
+        },
+        payload
       );
 
-      if (patchRes.ok) {
-        const updatedRows = await patchRes.json();
-        if (Array.isArray(updatedRows) && updatedRows.length > 0) {
-          return true;
-        }
+      if (patchRes.ok && Array.isArray(patchRes.data) && patchRes.data.length > 0) {
+        console.info('[RoadSenseSync] PATCH survey OK:', normalizedId, safeDistKm);
+        return true;
       }
 
       // 2. Insert new trip row if none existed yet
-      const postRes = await fetch(`${SUPABASE_URL}/rest/v1/pothole_training_images`, {
-        method: 'POST',
-        headers: this.getHeaders(),
-        body: JSON.stringify(payload),
-      });
+      const postRes = await this.sendHttp(
+        `${SUPABASE_URL}/rest/v1/pothole_training_images`,
+        'POST',
+        this.getHeaders(),
+        payload
+      );
 
+      if (!postRes.ok) {
+        console.warn('[RoadSenseSync] POST survey failed:', postRes.status, JSON.stringify(postRes.data));
+      } else {
+        console.info('[RoadSenseSync] POST survey OK:', normalizedId, safeDistKm);
+      }
       return postRes.ok;
-    } catch {
+    } catch (err) {
+      console.warn('[RoadSenseSync] syncSurveyedRoute exception:', err);
       return false;
     }
   }
@@ -135,18 +176,16 @@ export class DriverCloudSyncService {
    */
   static async fetchCloudHazards(): Promise<any[]> {
     try {
-      const res = await fetch(
+      const res = await this.sendHttp(
         `${SUPABASE_URL}/rest/v1/pothole_training_images?hazard_id=not.like.survey_trip_*&order=created_at.desc&limit=200`,
+        'GET',
         {
-          method: 'GET',
-          headers: {
-            apikey: SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-          },
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
         }
       );
       if (!res.ok) return [];
-      const rows = await res.json();
+      const rows = Array.isArray(res.data) ? res.data : [];
       return (rows || []).map((r: any) => ({
         id: r.hazard_id || r.id,
         lat: Number(r.latitude),
@@ -173,18 +212,16 @@ export class DriverCloudSyncService {
    */
   static async fetchSurveyedRoutes(): Promise<{ id: string; distanceKm: number; path: [number, number][] }[]> {
     try {
-      const res = await fetch(
+      const res = await this.sendHttp(
         `${SUPABASE_URL}/rest/v1/pothole_training_images?hazard_id=like.survey_trip_*&select=hazard_id,bbox&order=created_at.desc&limit=100`,
+        'GET',
         {
-          method: 'GET',
-          headers: {
-            apikey: SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-          },
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
         }
       );
       if (!res.ok) return [];
-      const rows = await res.json();
+      const rows = Array.isArray(res.data) ? res.data : [];
       return (rows || [])
         .map((r: any) => ({
           id: r.hazard_id,

@@ -141,6 +141,7 @@ export const App: React.FC = () => {
     const loadPastTrips = async () => {
       try {
         const trips = await localStorageService.getTrips();
+        console.info('[RoadSenseSync] Loaded local trips:', trips.length);
         const paths = trips
           .filter((t) => (t.path && t.path.length > 1) || ((t as any).breadcrumbs && (t as any).breadcrumbs.length > 1))
           .map((t) => {
@@ -199,6 +200,7 @@ export const App: React.FC = () => {
             }
 
             const normalizedId = t.id.startsWith('survey_trip_') ? t.id : `survey_trip_${t.id}`;
+            console.info('[RoadSenseSync] Trip check:', normalizedId, 'pts=', coords.length, 'meters=', meters, 'inCloud=', cloudRouteIds.has(normalizedId));
             if (!cloudRouteIds.has(normalizedId)) {
               const ok = await DriverCloudSyncService.syncSurveyedRoute(t.id, coords, meters / 1000);
               if (ok) {
