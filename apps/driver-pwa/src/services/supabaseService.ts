@@ -6,6 +6,8 @@ import { Capacitor, CapacitorHttp } from '@capacitor/core';
 const metaEnv = (import.meta as any).env || {};
 const SUPABASE_URL = metaEnv.VITE_SUPABASE_URL || 'https://qgzmzjhuhsusbixuhrjb.supabase.co';
 const SUPABASE_ANON_KEY = metaEnv.VITE_SUPABASE_ANON_KEY || 'sb_publishable_p7VjDkLhxJKghjnCVc8RXQ_Z-n3FAel';
+const VERIFICATION_AGENT_URL =
+  metaEnv.VITE_VERIFICATION_AGENT_URL || 'https://roadsense-ai-pothole-detector.vercel.app/api/verify-hazard';
 
 export interface EdgeHazardPayload {
   hazardId: string;
@@ -67,10 +69,65 @@ export class DriverCloudSyncService {
   }
 
   /**
-   * Edge telematics stream: push newly detected pothole with GPS to cloud
+   * AI Verification Agent Gatekeeper: asks Gemini 2.5 Flash on Vercel whether the image
+   * is an actual outdoor road pothole/hazard before uploading to Supabase & Admin Portal.
+   */
+  static async verifyHazardWithAgent(params: {
+    imageBase64: string;
+    speedKmh: number;
+    hazardClass?: string;
+    confidence: number;
+  }): Promise<{ verified: boolean; defectType?: string; reason?: string }> {
+    try {
+      const res = await this.sendHttp(
+        VERIFICATION_AGENT_URL,
+        'POST',
+        { 'Content-Type': 'application/json' },
+        params
+      );
+      if (res.ok && res.data) {
+        return {
+          verified: Boolean(res.data.verified),
+          defectType: res.data.defectType,
+          reason: res.data.reason,
+        };
+      }
+      return { verified: false, reason: `HTTP ${res.status}` };
+    } catch (err) {
+      return { verified: false, reason: 'Verification agent unreachable' };
+    }
+  }
+
+  /**
+   * Edge telematics stream: verify with AI Gatekeeper, then push real road pothole to Supabase
    */
   static async streamDetectionToCloud(hazard: EdgeHazardPayload): Promise<boolean> {
     try {
+      const speed = hazard.speedKmh ?? 0;
+      // Gate 1: Block stationary/indoor detections (< 5 km/h)
+      if (speed < 5) {
+        console.info('[RoadSenseAgent] Blocked stationary detection (<5 km/h):', hazard.hazardId);
+        return false;
+      }
+
+      // Gate 2: If a camera snapshot is attached, verify with Gemini 2.5 Flash Agent before publishing
+      let verifiedLabel = hazard.yoloLabel ?? `0 0.5 0.5 0.3 0.3`;
+      if (hazard.imageUrl && hazard.imageUrl.startsWith('data:image')) {
+        const agentResult = await this.verifyHazardWithAgent({
+          imageBase64: hazard.imageUrl,
+          speedKmh: speed,
+          hazardClass: hazard.yoloLabel || 'pothole',
+          confidence: hazard.confidence,
+        });
+
+        if (!agentResult.verified) {
+          console.warn('[RoadSenseAgent] Rejected fake detection:', agentResult.reason);
+          return false;
+        }
+        verifiedLabel = `verified:${agentResult.defectType || 'pothole'} ${verifiedLabel}`;
+        console.info('[RoadSenseAgent] Approved real road hazard:', agentResult.reason);
+      }
+
       const pointWkt = `POINT(${hazard.longitude} ${hazard.latitude})`;
       const payload = {
         hazard_id: hazard.hazardId,
@@ -79,12 +136,12 @@ export class DriverCloudSyncService {
         latitude: hazard.latitude,
         longitude: hazard.longitude,
         altitude: hazard.altitude ?? 762.0,
-        speed_kmh: hazard.speedKmh ?? 0.0,
+        speed_kmh: speed,
         heading: hazard.heading ?? 0.0,
         confidence: hazard.confidence,
         severity: hazard.severity,
         bbox: hazard.bbox ?? null,
-        yolo_label: hazard.yoloLabel ?? `0 0.5 0.5 0.3 0.3`,
+        yolo_label: verifiedLabel,
       };
 
       const res = await this.sendHttp(

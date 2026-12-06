@@ -518,8 +518,8 @@ export const App: React.FC = () => {
           }
         }
 
-        // Record hazard if trip active with attached GPS photo for cloud retraining
-        if (trip.isRecording) {
+        // Record & verify hazard if trip active and vehicle is actually moving (>= 5 km/h)
+        if (trip.isRecording && gps.speedKmh >= 5) {
           const projectedCoords = destinationPoint(gps.lat, gps.lon, dist, gps.heading);
 
           const newHazard: Hazard = {
@@ -545,9 +545,7 @@ export const App: React.FC = () => {
             reporterHash: `drv_${Math.floor(1000 + Math.random() * 9000)}`,
           };
 
-          trip.recordHazard(newHazard);
-
-          // Stream directly to Supabase PostGIS cloud table with attached GPS
+          // Run Gemini Verification Agent before publishing to Supabase & Admin Portal
           DriverCloudSyncService.streamDetectionToCloud({
             hazardId: newHazard.id,
             latitude: newHazard.lat,
@@ -556,7 +554,12 @@ export const App: React.FC = () => {
             heading: newHazard.heading,
             confidence: newHazard.confidence,
             severity: newHazard.severity,
+            yoloLabel: urgent.class,
             imageUrl: snapshotUrl,
+          }).then((approved) => {
+            if (approved) {
+              trip.recordHazard(newHazard);
+            }
           });
         }
       }
