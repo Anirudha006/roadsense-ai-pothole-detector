@@ -12,6 +12,8 @@ export function useTripRecorder() {
   const timerRef = useRef<any>(null);
   const lastPointRef = useRef<GPSPoint | null>(null);
   const isRecordingRef = useRef(false);
+  const latestTripRef = useRef<Trip | null>(null);
+  const hazardCountRef = useRef(0);
 
   const startTrip = useCallback(() => {
     const newTrip: Trip = {
@@ -24,63 +26,72 @@ export function useTripRecorder() {
     };
 
     isRecordingRef.current = true;
+    latestTripRef.current = newTrip;
+    hazardCountRef.current = 0;
     setCurrentTrip(newTrip);
     setIsRecording(true);
     setElapsedSeconds(0);
     setHazardCount(0);
     lastPointRef.current = null;
 
+    if (timerRef.current) clearInterval(timerRef.current);
     timerRef.current = setInterval(() => {
       setElapsedSeconds((prev) => prev + 1);
     }, 1000);
   }, []);
 
   const addGPSPoint = useCallback((pt: GPSPoint) => {
-    if (!isRecordingRef.current) return;
+    if (!isRecordingRef.current || !latestTripRef.current) return;
 
-    setCurrentTrip((prev) => {
-      if (!prev) return prev;
+    const prev = latestTripRef.current;
+    let addedDist = 0;
+    if (lastPointRef.current) {
+      addedDist = haversineDistance(
+        lastPointRef.current.lat,
+        lastPointRef.current.lon,
+        pt.lat,
+        pt.lon
+      );
+      // Ignore tiny GPS jitter < 5m so the surveyed green line stays clean on the road
+      if (addedDist < 5) return;
+    }
+    lastPointRef.current = pt;
 
-      let addedDist = 0;
-      if (lastPointRef.current) {
-        addedDist = haversineDistance(
-          lastPointRef.current.lat,
-          lastPointRef.current.lon,
-          pt.lat,
-          pt.lon
-        );
-        // Ignore tiny GPS jitter < 5m so the surveyed green line stays clean on the road
-        if (addedDist < 5) return prev;
-      }
-      lastPointRef.current = pt;
+    const updatedTrip: Trip = {
+      ...prev,
+      totalDistanceMeters: Math.round(prev.totalDistanceMeters + addedDist),
+      path: [...prev.path, pt],
+    };
 
-      const updatedTrip: Trip = {
-        ...prev,
-        totalDistanceMeters: Math.round(prev.totalDistanceMeters + addedDist),
-        path: [...prev.path, pt],
-      };
+    latestTripRef.current = updatedTrip;
+    setCurrentTrip(updatedTrip);
 
-      // Auto-save every 10 points & stream genuine surveyed path to Supabase
-      if (updatedTrip.path.length % 10 === 0) {
-        localStorageService.saveTrip(updatedTrip).catch(() => {});
-        const coords: [number, number][] = updatedTrip.path.map((p) => [p.lat, p.lon]);
-        DriverCloudSyncService.syncSurveyedRoute(
-          updatedTrip.id,
-          coords,
-          updatedTrip.totalDistanceMeters / 1000
-        ).catch(() => {});
-      }
-
-      return updatedTrip;
-    });
+    // Sync to localStorage & Supabase as soon as we have 2 points, and every 3 points thereafter
+    const len = updatedTrip.path.length;
+    if (len === 2 || len % 3 === 0) {
+      localStorageService.saveTrip(updatedTrip).catch(() => {});
+      const coords: [number, number][] = updatedTrip.path.map((p) => [p.lat, p.lon]);
+      DriverCloudSyncService.syncSurveyedRoute(
+        updatedTrip.id,
+        coords,
+        updatedTrip.totalDistanceMeters / 1000
+      ).catch(() => {});
+    }
   }, []);
 
   const recordHazard = useCallback(
     async (hazard: Hazard) => {
       if (!isRecordingRef.current) return;
 
-      setHazardCount((prev) => prev + 1);
-      setCurrentTrip((prev) => (prev ? { ...prev, potholesDetected: prev.potholesDetected + 1 } : null));
+      hazardCountRef.current += 1;
+      setHazardCount(hazardCountRef.current);
+      if (latestTripRef.current) {
+        latestTripRef.current = {
+          ...latestTripRef.current,
+          potholesDetected: hazardCountRef.current,
+        };
+        setCurrentTrip(latestTripRef.current);
+      }
 
       // Queue for offline sync
       await localStorageService.queueHazard(hazard);
@@ -89,7 +100,8 @@ export function useTripRecorder() {
   );
 
   const stopTrip = useCallback(async () => {
-    if (!currentTrip) return null;
+    const activeTrip = latestTripRef.current;
+    if (!activeTrip) return null;
 
     isRecordingRef.current = false;
     if (timerRef.current) {
@@ -98,26 +110,31 @@ export function useTripRecorder() {
     }
 
     const completedTrip: Trip = {
-      ...currentTrip,
+      ...activeTrip,
       endTime: Date.now(),
-      potholesDetected: hazardCount,
+      potholesDetected: hazardCountRef.current,
     };
 
+    latestTripRef.current = null;
     await localStorageService.saveTrip(completedTrip);
     if (completedTrip.path.length >= 2) {
       const coords: [number, number][] = completedTrip.path.map((p) => [p.lat, p.lon]);
-      await DriverCloudSyncService.syncSurveyedRoute(
+      const ok = await DriverCloudSyncService.syncSurveyedRoute(
         completedTrip.id,
         coords,
         completedTrip.totalDistanceMeters / 1000
       );
+      if (ok) {
+        completedTrip.syncStatus = 'synced';
+        await localStorageService.saveTrip(completedTrip).catch(() => {});
+      }
     }
 
     setIsRecording(false);
     setCurrentTrip(null);
 
     return completedTrip;
-  }, [currentTrip, hazardCount]);
+  }, []);
 
   useEffect(() => {
     return () => {

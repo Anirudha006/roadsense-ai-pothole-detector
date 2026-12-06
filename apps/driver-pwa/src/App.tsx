@@ -384,9 +384,14 @@ export const App: React.FC = () => {
   }, [gps.lat, gps.lon, gps.speedKmh, gps.heading, gps.isLocked, trip.isRecording, cachedHazards, settings.riskFactorFilter]);
 
   // Handle Detections from Video Canvas with GPS Photo Stamping for Cloud Retraining (Survey Mode only)
+  const lastStatsUpdateRef = useRef<number>(0);
   const handleDetections = useCallback(
     (detections: Detection[], stats: DetectorStats, snapshotUrl?: string) => {
-      setDetectorStats(stats);
+      const now = Date.now();
+      if (now - lastStatsUpdateRef.current >= 1000) {
+        lastStatsUpdateRef.current = now;
+        setDetectorStats(stats);
+      }
       if (appSectionMode !== 'survey' || !isCameraOn || detections.length === 0) return;
 
       // Find closest urgent detection

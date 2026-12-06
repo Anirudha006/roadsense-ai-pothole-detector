@@ -184,11 +184,12 @@ export const VideoDetectionCanvas: React.FC<VideoDetectionCanvasProps> = ({
       const container = containerRef.current;
 
       if (canvas && container) {
-        // Sync canvas resolution to actual display size
-        const rect = container.getBoundingClientRect();
-        if (canvas.width !== rect.width || canvas.height !== rect.height) {
-          canvas.width = rect.width;
-          canvas.height = rect.height;
+        // Sync canvas resolution to actual display size without layout-thrashing getBoundingClientRect()
+        const cw = container.clientWidth;
+        const ch = container.clientHeight;
+        if (cw > 0 && ch > 0 && (canvas.width !== cw || canvas.height !== ch)) {
+          canvas.width = cw;
+          canvas.height = ch;
         }
 
         const ctx = canvas.getContext('2d');

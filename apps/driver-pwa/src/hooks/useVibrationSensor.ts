@@ -36,6 +36,8 @@ export function useVibrationSensor(
 
   const bufferRef = useRef<VibrationReading[]>([]);
   const lastDetectionTimeRef = useRef<number>(0);
+  const lastUiUpdateRef = useRef<number>(0);
+  const lastDisplayedGRef = useRef<number>(1.0);
   const listenerActiveRef = useRef<boolean>(false);
 
   // Auto-listen on mount so G-force is live immediately on phone
@@ -64,9 +66,16 @@ export function useVibrationSensor(
         speedKmh: currentSpeedKmh,
       };
 
+      const now = Date.now();
       const g = Math.sqrt(rawAx * rawAx + rawAy * rawAy + rawAz * rawAz) / 9.80665;
-      if (!isNaN(g) && g > 0.1 && g < 10) {
-        setCurrentG(Number(g.toFixed(2)));
+      // Throttle UI state updates to ~4Hz (every 250ms) so App/Map never re-render at 60Hz
+      if (!isNaN(g) && g > 0.1 && g < 10 && now - lastUiUpdateRef.current >= 250) {
+        const roundedG = Number(g.toFixed(2));
+        if (Math.abs(roundedG - lastDisplayedGRef.current) >= 0.05) {
+          lastDisplayedGRef.current = roundedG;
+          setCurrentG(roundedG);
+        }
+        lastUiUpdateRef.current = now;
       }
 
       // Sliding 15-sample buffer (~300ms at 50Hz)
@@ -75,15 +84,14 @@ export function useVibrationSensor(
         bufferRef.current.shift();
       }
 
-      // Analyze every 5 samples
+      // Analyze every 8+ samples without triggering 60Hz React re-renders
       if (bufferRef.current.length >= 8) {
         const result = analyzeVibrationSequence(bufferRef.current, vehicleType);
-        setLastClassification(result);
 
         // Only trigger alerts if moving (speed >= 10 km/h) to prevent stationary false alerts
-        const now = Date.now();
         if (result.isPothole && currentSpeedKmh >= 10 && now - lastDetectionTimeRef.current > 3000) {
           lastDetectionTimeRef.current = now;
+          setLastClassification(result);
           onPotholeDetected?.(result);
         }
       }

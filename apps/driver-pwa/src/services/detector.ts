@@ -182,8 +182,8 @@ class DetectorService {
     if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) return;
 
     const now = performance.now();
-    // Run as fast as hardware allows (capped at ~25 FPS max to save battery)
-    if (now - this.lastDetectTime < 40) return;
+    // Cap at ~7-8 FPS (130ms) so WebGL Google Map stays silky-smooth at 60 FPS on mobile
+    if (now - this.lastDetectTime < 130) return;
     this.lastDetectTime = now;
 
     if (!this.offscreenCanvas) {

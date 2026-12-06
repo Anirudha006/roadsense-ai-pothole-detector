@@ -1046,6 +1046,10 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
     setIsNavigating(true);
     setIsUserPanned(false);
     setCurrentStepIndex(0);
+    // In Survey Mode, automatically start trip recording so the green road path syncs to Admin Portal
+    if (appSectionMode === 'survey' && !isRecordingTrip && onStartTrip) {
+      onStartTrip();
+    }
     if (mapInstanceRef.current) {
       mapInstanceRef.current.easeTo({
         center: [activeVehiclePos[1], activeVehiclePos[0]],
@@ -1063,6 +1067,9 @@ export const CornerNavigationMap: React.FC<CornerNavigationMapProps> = ({
     setIsNavigating(false);
     setIsSimulatingRide(false);
     setIsUserPanned(false);
+    if (isRecordingTrip && onStopTrip) {
+      onStopTrip();
+    }
     if (mapInstanceRef.current && routeCoordinates.length > 0) {
       const first = routeCoordinates[0];
       const bounds = new maplibregl.LngLatBounds([first[1], first[0]], [first[1], first[0]]);
